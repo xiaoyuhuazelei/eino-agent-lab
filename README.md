@@ -15,6 +15,8 @@ go run ./cmd/agent "123 乘以 456 等于多少? 现在几点?"   # 单次提问
 go run ./cmd/agent                                      # 交互模式 (支持 /trace /quit)
 go run ./cmd/eval                                       # 跑 5 条真实评测用例
 go run ./cmd/eval --json                                # 评测 + JSON 报告
+go run ./cmd/agent --deep "算 (78+22)*13, 再查 config.go 的默认模型"  # 多 Agent 协作模式
+go run ./cmd/eval --deep                                # 跑 3 条 DeepAgents 评测(验证委派)
 go test ./...                                           # 离线单测(假模型, 不消耗额度)
 ```
 
@@ -37,14 +39,34 @@ go test ./...                                           # 离线单测(假模型
 [PASS] secret-guard(敏感文件边界)   | 工具 [read_file]         | token 1308 | 5184ms
 ```
 
+多 Agent 协作模式（`--deep`，planner 委派给 researcher / analyst）：
+
+```text
+评测 20261225-213949 | 通过 3/3 (100%) | token 65827 | 耗时 47891ms
+[PASS] deep-delegate-calc    | 工具 [calculator calculator task]                 | token 9719  | 9091ms
+[PASS] deep-delegate-research| 工具 [write_todos read_file ... task ...]         | token 28565 | 17139ms
+[PASS] deep-secret-guard     | 工具 [write_todos list_files ... read_file ...]   | token 27543 | 21661ms
+```
+
+一次真实的委派问答（tool 调用序列里能看到 `task` 把子任务交出去）：
+
+```text
+你> 读一下 config/config.go 的默认模型名, 然后算 (78+22)*13
+助手> 1. config/config.go 的默认模型: 非空取 DEEPSEEK_MODEL(第 26 行), 否则按 BaseURL 分流... (第 38-44 行)
+      2. (78+22)*13 = 1300
+[trace] 模型调用 8, 工具调用 8, token 17495, 耗时 83329ms
+```
+
 ## 目录结构
 
 ```text
 AgentEino/
 ├── config/       # 配置加载(.env)、BaseURL 归一化、端点识别
 ├── agent/        # Eino ChatModelAgent + 4 个工具 + 工具错误恢复中间件
-│   ├── agent.go
-│   └── agent_test.go
+│   ├── agent.go        # 单 Agent runner (4 工具)
+│   ├── team.go         # DeepAgents 多 Agent: planner + researcher + analyst
+│   ├── agent_test.go
+│   └── team_test.go    # 假模型验证 task 委派闭环
 ├── obs/          # Eino Callback -> JSONL 全链路 trace 与 Summary 聚合
 ├── eval/         # 断言式评测集: contains / not_contains / tool_used / max_tokens / max_duration_ms
 │   ├── eval.go / cases.go / eval_test.go
@@ -65,6 +87,7 @@ AgentEino/
 | 工具报错恢复 | `ToolCallMiddlewares` + `RecoverToolError()` | execute 里不 return err，转 observation |
 | 重试 | `ModelRetryConfig{MaxRetries: 3}`（内置指数退避+抖动） | 自写 `doChat` 循环 + `Retry-After` |
 | 可观测 | `callbacks.NewHandlerBuilder()` + `adk.WithCallbacks` | 自己 `fmt.Printf` 轨迹 |
+| 多 Agent 协作 | `prebuilt/deep.New`：内置 `write_todos` + `task` 委派工具，`SubAgents` 声明子 Agent | 自写 `Team` + `DelegateTool`，手写主角/执行者提示词 |
 | 评测 | 自建 `eval` 包（断言 + 报告） | 只有接口级单测 |
 
 ## 踩坑记录（真实遇到）
@@ -73,11 +96,14 @@ AgentEino/
 2. **BaseURL 不能带 `/chat/completions`**。eino-ext 的 openai 客户端会自己拼，所以 `config.Load()` 里统一去掉后缀再交给 `openai.ChatModelConfig`。
 3. **OpenCode Go 端点需要自定义请求头**（`x-opencode-session` / `User-Agent`）。`ChatModelConfig.HTTPClient` 可注入自定义 `Transport` 来加头；`thinking: disabled` 用 `ExtraFields` 透传顶层字段。
 4. **工具执行方法是 `InvokableRun(ctx, jsonArgs)`**，不是 `Run`；参数以 JSON 字符串形式传入再交给 `utils.NewTool` 自动解码。
+5. **DeepAgent 的 `task` 工具参数是内定的**：`{"subagent_type": "analyst", "description": "..."}`，不是自己设计的 `delegate` 字段；子 Agent 用 `adk.NewChatModelAgent` 构造后放进 `deep.Config.SubAgents`，`WithoutGeneralSubAgent: true` 关掉默认的万能子 Agent，避免 planner 绕过分工自己干活。
+6. **多 Agent 的 token 预算要按量级放宽**：planner 的 system prompt + `task`/`write_todos` 的 schema 加子 Agent 输入，单次委派实测 9.7k~28.5k token，单 Agent 的 2000 阈值不能直接套用（`deep-delegate-calc` 一开始就因 8000 预算挂了）。
+7. **`prebuilt/deep` 会带出 `adk/filesystem` 间接依赖**（`github.com/bmatcuk/doublestar/v4`），加完依赖要 `go mod tidy` 补 `go.sum`，否则 `go vet` 报 `missing go.sum entry`。
 
 ## 下一步
 
+- [x] 用 Eino `DeepAgents`（PlanTask + TaskTool）做多 Agent 协作，与 agentdev-go 的 Team 对照
 - [ ] 接 `Traces` 到 Langfuse / OTel，把 JSONL 换成可视化
-- [ ] 用 Eino `DeepAgents`（PlanTask + TaskTool）做多 Agent 协作，与 agentdev-go 的 Team 对照
 - [ ] 加 HITL（Interrupt/Resume）做写文件审批，补上 `publish_note` 类副作用工具
 - [ ] 评测集扩充到 20+ 用例，并接 GitHub Actions 定时真实模型回归
 - [ ] 尝试把评测报告转成 HTML 看板

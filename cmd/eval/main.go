@@ -8,29 +8,51 @@ import (
 	"os"
 	"strings"
 
+	"github.com/cloudwego/eino/adk"
+
 	"einoagent/agent"
 	"einoagent/config"
 	"einoagent/eval"
 )
 
 func main() {
+	mode, jsonOut := "single", false
+	for _, a := range os.Args[1:] {
+		switch a {
+		case "--json":
+			jsonOut = true
+		case "--deep", "--mode=deep":
+			mode = "deep"
+		}
+	}
+
 	cfg, err := config.Load()
 	if err != nil {
 		fmt.Println("配置错误:", err)
 		os.Exit(2)
 	}
-	runner, err := agent.NewRunner(context.Background(), cfg)
+
+	var runner *adk.Runner
+	cases := eval.DefaultCases()
+	if mode == "deep" {
+		runner, err = agent.NewDeepRunner(context.Background(), cfg)
+		cases = eval.DeepCases()
+	} else {
+		runner, err = agent.NewRunner(context.Background(), cfg)
+	}
 	if err != nil {
 		fmt.Println("初始化失败:", err)
 		os.Exit(2)
 	}
-	report, err := eval.Run(context.Background(), runner, eval.DefaultCases(), "traces")
+
+	report, err := eval.Run(context.Background(), runner, cases, "traces")
 	if err != nil {
 		fmt.Println("评测执行失败:", err)
 		os.Exit(2)
 	}
+	fmt.Printf("模式: %s | 用例 %d 条\n", mode, len(cases))
 	printText(report)
-	if len(os.Args) > 1 && os.Args[1] == "--json" {
+	if jsonOut {
 		raw, _ := json.MarshalIndent(report, "", "  ")
 		fmt.Println(string(raw))
 	}

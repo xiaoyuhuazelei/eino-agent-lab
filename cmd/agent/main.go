@@ -20,23 +20,33 @@ import (
 const traceDir = "traces"
 
 func main() {
+	mode, args := parseMode(os.Args[1:])
+
 	cfg, err := config.Load()
 	if err != nil {
 		fmt.Println("配置错误:", err)
 		return
 	}
-	runner, err := agent.NewRunner(context.Background(), cfg)
+	var runner *adk.Runner
+	if mode == "deep" {
+		runner, err = agent.NewDeepRunner(context.Background(), cfg)
+	} else {
+		runner, err = agent.NewRunner(context.Background(), cfg)
+	}
 	if err != nil {
 		fmt.Println("初始化失败:", err)
 		return
 	}
 
-	if len(os.Args) > 1 {
-		ask(runner, strings.Join(os.Args[1:], " "))
+	if len(args) > 0 {
+		ask(runner, strings.Join(args, " "))
 		return
 	}
 
-	fmt.Println("Eino Agent 已启动, 工作目录:", cfg.Root)
+	fmt.Printf("Eino Agent 已启动 (模式: %s), 工作目录: %s\n", mode, cfg.Root)
+	if mode == "deep" {
+		fmt.Println("多 Agent 模式: planner 负责拆任务, researcher 查文件, analyst 算数/查时间")
+	}
 	fmt.Println("输入问题对话; /trace 查看最近 trace 文件; /quit 退出")
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
@@ -64,6 +74,27 @@ func main() {
 		}
 		lastTrace = ask(runner, line)
 	}
+}
+
+// parseMode 支持 `--deep` / `--mode=deep` / `--mode deep` 放在问题之前; 默认单 Agent 模式。
+func parseMode(args []string) (string, []string) {
+	mode := "single"
+	for len(args) > 0 {
+		switch {
+		case args[0] == "--deep" || args[0] == "--mode=deep":
+			mode, args = "deep", args[1:]
+		case args[0] == "--mode=core":
+			mode, args = "single", args[1:]
+		case args[0] == "--mode" && len(args) > 1:
+			if args[1] == "deep" {
+				mode = "deep"
+			}
+			args = args[2:]
+		default:
+			return mode, args
+		}
+	}
+	return mode, args
 }
 
 func ask(runner *adk.Runner, question string) string {
