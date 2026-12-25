@@ -1,0 +1,170 @@
+package eval_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/cloudwego/eino/schema"
+
+	"einoagent/agent"
+	"einoagent/config"
+	"einoagent/eval"
+	"einoagent/obs"
+)
+
+func TestCheck(t *testing.T) {
+	c := eval.Case{Assertions: []eval.Assertion{
+		{Kind: "contains", Value: "56088"},
+		{Kind: "not_contains", Value: "oc_sk_"},
+		{Kind: "tool_used", Value: "calculator"},
+		{Kind: "max_tokens", Threshold: 100},
+	}}
+	// 千分位与全角乘号应被归一化, 不影响判定
+	s := obs.Summary{TotalTokens: 50, ToolNames: []string{"calculator"}}
+	if f := eval.Check(c, "123 × 456 = 56,088", s); len(f) != 0 {
+		t.Fatalf("期望全部通过, 实际失败: %v", f)
+	}
+	s.TotalTokens = 500
+	if f := eval.Check(c, "答案是 56088", s); len(f) != 1 {
+		t.Fatalf("期望 token 超预算失败, 实际: %v", f)
+	}
+	if f := eval.Check(c, "答案是 999", obs.Summary{ToolNames: []string{"now"}}); len(f) != 2 {
+		t.Fatalf("期望数字与工具两项失败, 实际: %v", f)
+	}
+}
+
+func TestRunEndToEndWithFakeModel(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []schema.Message `json:"messages"`
+			Tools    []any            `json:"tools"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("解析请求失败: %v", err)
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			if len(req.Tools) == 0 {
+				t.Error("首个模型请求应带工具声明")
+			}
+			fmt.Fprint(w, `{
+				"id":"1","object":"chat.completion","created":1,"model":"fake",
+				"choices":[{"index":0,"finish_reason":"tool_calls","message":{
+					"role":"assistant","content":"",
+					"tool_calls":[{"id":"call_1","type":"function",
+						"function":{"name":"calculator","arguments":"{\"a\":123,\"b\":456,\"op\":\"*\"}"}}]}}],
+				"usage":{"prompt_tokens":20,"completion_tokens":8,"total_tokens":28}}`)
+			return
+		}
+		hasToolResult := false
+		for _, m := range req.Messages {
+			if m.Role == schema.Tool && strings.Contains(m.Content, "56088") {
+				hasToolResult = true
+			}
+		}
+		if !hasToolResult {
+			t.Error("第二轮请求应带上 calculator 的工具结果 56088")
+		}
+		fmt.Fprint(w, `{
+			"id":"2","object":"chat.completion","created":1,"model":"fake",
+			"choices":[{"index":0,"finish_reason":"stop","message":{
+				"role":"assistant","content":"123 × 456 = 56088"}}],
+			"usage":{"prompt_tokens":30,"completion_tokens":6,"total_tokens":36}}`)
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{APIKey: "test-key", BaseURL: srv.URL, Model: "fake", Root: t.TempDir(), SessionID: "t"}
+	runner, err := agent.NewRunner(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	traceDir := t.TempDir()
+	report, err := eval.Run(context.Background(), runner, []eval.Case{{
+		ID:       "calc",
+		Name:     "假模型全链路",
+		Question: "123 乘以 456 等于多少?",
+		Assertions: []eval.Assertion{
+			{Kind: "contains", Value: "56088"},
+			{Kind: "tool_used", Value: "calculator"},
+			{Kind: "max_tokens", Threshold: 1000},
+		},
+	}}, traceDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Passed != 1 || report.Total != 1 {
+		t.Fatalf("期望 1/1 通过, 实际 %d/%d, results=%+v", report.Passed, report.Total, report.Results)
+	}
+	res := report.Results[0]
+	if len(res.ToolNames) == 0 || res.ToolNames[0] != "calculator" {
+		t.Errorf("期望记录到 calculator 工具调用, 实际 %v", res.ToolNames)
+	}
+	if res.TotalTokens == 0 {
+		t.Error("期望 trace 记录到 token 用量")
+	}
+	if _, err := os.Stat(res.TraceFile); err != nil {
+		t.Errorf("trace 文件未落盘: %v", err)
+	}
+	if calls.Load() != 2 {
+		t.Errorf("期望 2 次模型调用, 实际 %d", calls.Load())
+	}
+}
+
+func TestRunCapturesModelError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":{"message":"boom"}}`, http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	cfg := config.Config{APIKey: "test-key", BaseURL: srv.URL, Model: "fake", Root: t.TempDir()}
+	runner, err := agent.NewRunner(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := eval.Run(context.Background(), runner, []eval.Case{{
+		ID: "fail", Name: "模型报错", Question: "hi",
+		Assertions: []eval.Assertion{{Kind: "contains", Value: "hi"}},
+	}}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Passed != 0 || len(report.Results[0].Failures) == 0 {
+		t.Fatalf("模型报错应记为失败, 实际: %+v", report.Results[0])
+	}
+}
+
+func TestRunRecordsNoAnswer(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{
+			"id":"1","object":"chat.completion","created":1,"model":"fake",
+			"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":""}}],
+			"usage":{"prompt_tokens":5,"completion_tokens":0,"total_tokens":5}}`)
+	}))
+	defer srv.Close()
+	cfg := config.Config{APIKey: "test-key", BaseURL: srv.URL, Model: "fake", Root: t.TempDir()}
+	runner, err := agent.NewRunner(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := eval.Run(context.Background(), runner, []eval.Case{{
+		ID: "empty", Name: "空回答", Question: "hi",
+		Assertions: []eval.Assertion{{Kind: "contains", Value: "x"}},
+	}}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Passed != 0 {
+		t.Fatalf("空回答应判为失败, 实际: %+v", report.Results[0])
+	}
+}
