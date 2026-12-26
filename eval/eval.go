@@ -58,6 +58,7 @@ type CaseResult struct {
 // Report 是一轮评测的汇总报告。
 type Report struct {
 	RunID       string       `json:"run_id"`
+	Mode        string       `json:"mode,omitempty"` // 由调用方标注(single / deep), 供 HTML 看板与 JSON 报告展示
 	Total       int          `json:"total"`
 	Passed      int          `json:"passed"`
 	PassRate    float64      `json:"pass_rate"`

@@ -17,6 +17,58 @@ import (
 	"einoagent/obs"
 )
 
+// defaultHTMLPath 是 --html 不带路径时的默认输出位置(留在已 gitignore 的 traces/ 下)。
+const defaultHTMLPath = "traces/eval-report.html"
+
+// evalOptions 是解析后的命令行参数。
+type evalOptions struct {
+	mode     string // single / deep
+	jsonOut  bool   // --json: 额外打印 JSON 报告
+	only     string // --only id1,id2: 只跑指定用例
+	htmlOut  bool   // --html: 生成 HTML 看板
+	htmlPath string // --html 的值; 为空时用 defaultHTMLPath
+}
+
+// parseArgs 解析 cmd/eval 的命令行参数。
+// --html 后跟非 flag 参数时视作输出路径(--html out/report.html), 否则用默认路径。
+func parseArgs(args []string) evalOptions {
+	opt := evalOptions{mode: "single"}
+	for i := 0; i < len(args); i++ {
+		switch a := args[i]; {
+		case a == "--json":
+			opt.jsonOut = true
+		case a == "--deep" || a == "--mode=deep":
+			opt.mode = "deep"
+		case a == "--only" && i+1 < len(args):
+			opt.only = args[i+1]
+			i++
+		case strings.HasPrefix(a, "--only="):
+			opt.only = strings.TrimPrefix(a, "--only=")
+		case a == "--html":
+			opt.htmlOut = true
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				opt.htmlPath = args[i+1]
+				i++
+			}
+		case strings.HasPrefix(a, "--html="):
+			opt.htmlOut = true
+			opt.htmlPath = strings.TrimPrefix(a, "--html=")
+		}
+	}
+	return opt
+}
+
+// resolveHTMLPath 返回本轮 HTML 看板的输出路径; 未启用 --html 时返回空串。
+func resolveHTMLPath(opt evalOptions) string {
+	if !opt.htmlOut {
+		return ""
+	}
+	if opt.htmlPath != "" {
+		return opt.htmlPath
+	}
+	return defaultHTMLPath
+}
+
 func main() {
 	// 退出码经 run() 返回, 而不是在流程里直接 os.Exit:
 	// 这样 Langfuse 的 defer Shutdown 才会执行, 缓冲的 trace 不会丢
@@ -24,21 +76,8 @@ func main() {
 }
 
 func run() int {
-	args := os.Args[1:]
-	mode, jsonOut, only := "single", false, ""
-	for i := 0; i < len(args); i++ {
-		switch a := args[i]; {
-		case a == "--json":
-			jsonOut = true
-		case a == "--deep" || a == "--mode=deep":
-			mode = "deep"
-		case a == "--only" && i+1 < len(args):
-			only = args[i+1]
-			i++
-		case strings.HasPrefix(a, "--only="):
-			only = strings.TrimPrefix(a, "--only=")
-		}
-	}
+	opt := parseArgs(os.Args[1:])
+	mode, jsonOut, only := opt.mode, opt.jsonOut, opt.only
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -95,11 +134,20 @@ func run() int {
 		fmt.Println("评测执行失败:", err)
 		return 2
 	}
+	report.Mode = mode
 	fmt.Printf("模式: %s | 用例 %d 条\n", mode, len(cases))
 	if lf.Enabled() {
 		fmt.Println("远端 trace: Langfuse 已启用 →", lf.Host)
 	}
 	printText(report)
+	// 失败用例更要能复盘: 先写看板再决定退出码
+	if htmlPath := resolveHTMLPath(opt); htmlPath != "" {
+		if err := eval.WriteHTML(htmlPath, report); err != nil {
+			fmt.Println("[报告] HTML 看板写入失败:", err)
+			return 2
+		}
+		fmt.Printf("[报告] HTML 看板已写入 → %s (单文件自包含, 浏览器直接打开)\n", htmlPath)
+	}
 	if jsonOut {
 		raw, _ := json.MarshalIndent(report, "", "  ")
 		fmt.Println(string(raw))

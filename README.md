@@ -21,6 +21,8 @@ go run ./cmd/agent --resume ask-20261226-144043.511     # 指定 checkpoint ID �
 go run ./cmd/agent --budget 5000 "问题"                 # 本轮 token 预算 5000 (默认 50000; 0 不限)
 go run ./cmd/eval                                       # 跑 26 条单 Agent 真实评测用例
 go run ./cmd/eval --json                                # 评测 + JSON 报告
+go run ./cmd/eval --html                                # 评测 + 生成单文件 HTML 看板 traces/eval-report.html
+go run ./cmd/eval --only calc-single,time-now --html=out/eval.html  # 只跑指定用例并指定看板路径
 go run ./cmd/eval --only calc-single,time-now           # 只跑指定 ID 的用例, 调试单条用
 go run ./cmd/agent --deep "算 (78+22)*13, 再查 config.go 的默认模型"  # 多 Agent 协作模式
 go run ./cmd/eval --deep                                # 跑 7 条 DeepAgents 评测(验证委派)
@@ -36,6 +38,8 @@ go test ./...                                           # 离线单测(假模型
 > 问答进行中按 `Ctrl+C` 会**优雅取消当前这一轮**并保留 checkpoint（审批等待中按也行），终端会打印 `--resume <id>`；空闲时按 `Ctrl+C` 正常退出。`--resume` 自动恢复原问题、原模式（single/deep）与原会话，成功后把这一轮问答写回原会话并清理现场。
 >
 > token 预算：每轮问答默认上限 **50000 tokens**（`TOKEN_BUDGET` 可改，`--budget <tokens>` 临时覆盖，`0` 表示不限）。模型调用前检查额度、调用后按 usage 累加，用尽后停止继续调用模型并在 `[trace]` 后打印 `[预算] 已用 X / Y tokens`。
+>
+> 评测看板：`cmd/eval --html` 在 `traces/eval-report.html` 生成**单文件自包含 HTML 看板**（`--html <path>` / `--html=<path>` 可改路径）。含通过率进度条、总 token/耗时、每条用例的问答/工具/trace 与失败原因，支持「仅失败 / 仅通过」筛选、关键词搜索和浅色/暗色自适应；无任何 CDN 或外链资源，离线可开。
 
 ## 真实输出
 
@@ -133,6 +137,34 @@ go test ./...                                           # 离线单测(假模型
 > `write_file` / `publish_note` 需要人工审批（会触发 HITL 中断），不进评测集，只在 CLI 里用 y/N 体验。
 > `eval/cases_test.go` 守住用例目录的底线：单 Agent ≥ 20 条、DeepAgents ≥ 5 条、ID 不重复、断言 Kind 合法、禁止把副作用工具写进 `tool_used`。
 > 调试单条：`go run ./cmd/eval --only calc-single,time-now`（`--deep --only deep-secret-guard` 同理）。
+
+### HTML 看板（`--html`）
+
+`eval.RenderHTML` 用标准库 `html/template` 把 `Report` 渲染成单文件 HTML（内联 CSS/JS，无外部依赖），`cmd/eval` 通过 `--html` 写盘：
+
+| 用法 | 行为 |
+|---|---|
+| `go run ./cmd/eval --html` | 跑评测并在 `traces/eval-report.html` 生成看板 |
+| `go run ./cmd/eval --html <path>` / `--html=<path>` | 指定输出路径（父目录自动创建） |
+| `go run ./cmd/eval --only calc-single,time-now --html` | 只跑两条并生成看板 |
+
+看板内容：通过率（进度条 + `通过 X / Y 条`）、总 token（输入+输出）、总耗时、失败数；每条用例卡片包含 `PASS/FAIL` 徽章、ID/名称、工具调用、token、耗时、问题、回答（保留换行）、失败原因与 trace 文件路径；顶部可「全部 / 仅失败 / 仅通过」筛选并搜索 ID/名称/问题/工具/失败原因。所有字段走 `html/template` 自动转义，模型答案里的 `<script>` 或引号不会变成可执行内容。
+
+真实模型验证（`--only calc-single,time-now --html`）：
+
+```text
+模式: single | 用例 2 条
+远端 trace: Langfuse 已启用 → https://jp.cloud.langfuse.com
+评测 20261226-154555 | 通过 2/2 (100%) | token 3446 | 耗时 7203ms
+------------------------------------------------------------------------
+[PASS] calc-single (单次精确计算) | 工具 [calculator] | token 1766 | 4669ms
+[PASS] time-now (查询当前时间) | 工具 [now] | token 1680 | 2534ms
+[报告] HTML 看板已写入 → traces/eval-report.html (单文件自包含, 浏览器直接打开)
+```
+
+本次生成的看板为 12,436 字节；用 Chromium 无头截图检查了浅色、暗色（`--force-dark-mode`）与含失败用例的排版；离线单测覆盖正常/失败/全通过/空报告、XSS 载荷转义、无外链、自动建目录与 `--html` 参数解析。
+
+> 有用例失败时同样会先写看板再返回退出码 1，方便直接打开复盘；`traces/` 已 gitignore，看板不会误提交。
 
 ## 多轮会话与流式输出
 
@@ -423,14 +455,16 @@ AgentEino/
 │   └── session_test.go
 ├── obs/          # trace.go: Eino Callback -> JSONL + Summary 聚合(含流式 OnEndWithStreamOutput, 取消后等待有上限);
 │                 # langfuse.go: 官方 Langfuse v2 回调 OTLP 上报; trace_test.go / langfuse_test.go
-├── eval/         # 断言式评测集: contains / contains_any / not_contains / tool_used / tool_not_used / no_tool / no_secret / max_tokens / max_duration_ms
+├── eval/         # 断言式评测集 + 单文件 HTML 看板: contains / contains_any / not_contains / tool_used / tool_not_used / no_tool / no_secret / max_tokens / max_duration_ms
 │   ├── eval.go / cases.go / eval_test.go / cases_test.go
+│   ├── html.go   # RenderHTML / WriteHTML: 纯标准库 html/template 自包含看板(内联 CSS/JS, 深浅色, 筛选/搜索)
+│   └── html_test.go  # 看板单测: 通过/失败/全过/空报告、XSS 转义、无外链、写文件
 ├── cmd/
 │   ├── agent/    # 流式交互 & 单次入口; 会话恢复与保存、Ctrl+C 取消、--resume 续跑、审批、token 预算
 │   │   ├── main.go / main_test.go       # 参数解析(--budget 等) / 信号处理 / lineReader / 审批 / ask & resume & finishTrace(预算提示)
 │   │   └── resume.go / resume_test.go   # .meta.json 旁路元数据 + resolveResumeID + checkpointExists
-│   └── eval/     # 评测运行器, 失败时退出码 1 (可接 CI)
-├── traces/       # 运行期生成(trace JSONL + checkpoints/*.ckpt + *.meta.json), 已 gitignore
+│   └── eval/     # 评测运行器: --json / --deep / --only / --html, 失败退出码 1 (可接 CI); main_test.go
+├── traces/       # 运行期生成(trace JSONL + checkpoints/*.ckpt + *.meta.json + eval-report.html), 已 gitignore
 ├── sessions/     # 多轮会话 JSONL (每会话一个文件), 已 gitignore
 ├── notes/        # write_file / publish_note 的落盘目录, 已 gitignore
 └── .env          # 本机密钥, 已 gitignore
@@ -451,7 +485,7 @@ AgentEino/
 | 人工审批 HITL | `tool.StatefulInterrupt` + `Runner.ResumeWithParams` + `CheckPointStore`，封装成 `RequireApproval` 中间件 | `agentcore` 暂无审批环节（仅在设计里） |
 | 取消与续跑 | `adk.WithCancel()`（`AgentCancelFunc`）+ `*adk.CancelError` + `Runner.Resume` / `ResumeWithParams` + `CheckPointStore`；`CancelImmediate` / `WithRecursive` 级联 DeepAgent 子 Agent | 自写 context 取消与状态快照（未做续跑） |
 | token 预算 | 自定义 `model.ToolCallingChatModel` 装饰器（`Generate` / `Stream` 前检查、后按 usage 累加，`WithTools` 共享同一预算），重试用 `IsRetryAble` 排除预算错误 | 自写调用次数/估算 token 上限与中断（未做按真实 usage 累计） |
-| 评测 | 自建 `eval` 包（断言 + 报告） | 只有接口级单测 |
+| 评测 | 自建 `eval` 包（断言 + 报告 + 单文件 HTML 看板） | 只有接口级单测 |
 
 ## 踩坑记录（真实遇到）
 
@@ -481,6 +515,7 @@ AgentEino/
 24. **真实模型验证用 `CTRL_BREAK_EVENT` 更干净**：Windows 下 Python 用 `CREATE_NEW_PROCESS_GROUP` 启动子进程后 `os.kill(pid, signal.CTRL_BREAK_EVENT)`，Go 的 `os/signal.Notify(..., os.Interrupt)` 能收到且不会波及测试脚本自己；`CTRL_C_EVENT` 会发给同控制台所有进程。另外 CLI 的流式提示 `允许执行? [y/N] ` 末尾没有换行，按行读管道时要等后面的换行才能看到整行，脚本里用上一行（`请求执行`）判断更稳。
 25. **给模型套一层装饰器后 `[trace] 模型调用` 翻倍、Langfuse 多一层重复 span**：ADK 用 `components.IsCallbacksEnabled(model)` 判断模型是否自己上报回调；包装类型没实现 `Checker` 时框架会再套一层 `callbackInjectionModelWrapper`、额外记一条 `ChatModel` span（实测单次模型调用变成 `模型调用 2`，包 `budgetModel` 前后 trace 对比一目了然）。修法：`budgetModel` 实现 `IsCallbacksEnabled()` 委托 `components.IsCallbacksEnabled(inner)`，并透传 `GetType()` 让回调仍识别为 `OpenAI`；改后 `模型调用 1` 与 Langfuse 记录恢复原样。
 26. **预算要「调用前拦截」而不是「超线就判失败」**：流式响应的 usage 往往只在最后一帧才到，此时回答已经完整生成；若总数过线就报错会把完整答案丢掉。所以规则是：调用前 `used >= limit` 直接拦（不发 HTTP），调用后只记账；最后一轮超线但回答已完整就保留答案并提示 `[预算] 已超出预算`，模型若还要再来一轮（工具回环）才会被拦。另外 ADK 的 `ModelRetryConfig` 默认对**任何非 nil error** 都重试（`IsRetryAble` 为 nil → `defaultIsRetryAble` 恒 true），必须显式排除 `ErrBudgetExceeded` 否则要白等三次指数退避；流式 usage 可能在多帧重复出现同一个值，要按「只累加比之前更大的差值」去重，避免一次调用被记两三倍。
+27. **评测看板不要手拼 HTML，`--html` 的空格取值也要防歧义**：模型答案/失败原因可能带 `<script>` 或引号，字符串拼接会有 XSS 风险；用 `html/template` 自动转义，动态检索串放 `data-search`、进度条用 `<progress max="100" value="...">`（避免动态 CSS 宽度被模板过滤器拦成 `ZgotmplZ`），并用单测断言原始载荷不出现。参数上 `--html out.html` 要先判断下一参数不以 `-` 开头才消费，否则 `--html --only x` 会把 `--only` 当成文件名；`--html=` 空值回退默认路径。
 
 ## 下一步
 
@@ -492,7 +527,7 @@ AgentEino/
 - [x] Ctrl+C 优雅取消 + `--resume` 续跑（ADK `WithCancel` 取消句柄、审批等待可唤醒且不误计拒绝、checkpoint + `.meta.json` 旁路元数据、按原模式/原问题/原会话续跑并写回；单 Agent / DeepAgent / 交互模式真实模型验证通过）
 - [x] 运行期 token 预算（`TokenBudget` + `budgetModel` 装饰器，模型调用前检查、调用后按 usage 累加，每轮独立 / DeepAgent 多 Agent 共享，默认 50000、`TOKEN_BUDGET` 与 `--budget` 可调，超限停止继续调用模型并打印用量）
 - [ ] 接 GitHub Actions 定时真实模型回归（需要仓库配 `DEEPSEEK_API_KEY` 与 Langfuse Secrets）
-- [ ] 尝试把评测报告转成 HTML 看板
+- [x] 评测报告 HTML 看板（`eval.RenderHTML/WriteHTML` 纯标准库 `html/template` 单文件自包含看板，`--html [path]` 输出到 `traces/eval-report.html`；总览卡片/进度条/用例卡片/失败原因/「仅失败」筛选与搜索、浅色暗色自适应；真实模型与 XSS 转义单测通过）
 
 ## 安全
 
