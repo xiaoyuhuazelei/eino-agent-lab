@@ -82,8 +82,8 @@ runner.Query(traceCtx, question, adk.WithCallbacks(handlers...))
 
 ```bash
 LANGFUSE_HOST=https://jp.cloud.langfuse.com       # 区域要一致: JP/EU(cloud.langfuse.com)/US(us.cloud.langfuse.com); 只填两 key 默认 EU
-LANGFUSE_PUBLIC_KEY=cmy3vi...                     # Public Key: 项目 ID 形态 25 位串(旧版 pk-lf- 开头)
-LANGFUSE_SECRET_KEY=sk-lf-...                     # Secret Key: sk-lf- 开头的 42 位串
+LANGFUSE_PUBLIC_KEY=pk-lf-...                     # Public Key: pk-lf- 开头 42 位(部分账号为 25 位项目 ID 串, 同样填这里)
+LANGFUSE_SECRET_KEY=sk-lf-...                     # Secret Key: sk-lf- 开头 42 位, 别和 Public Key 填反
 ```
 
 > 两把 key 填反、或 Host 与项目所在区不一致，都会在发送时收到 `401 Unauthorized (Invalid credentials)`。2026-12-26 用 JP 区真实账号验证：CLI 与 `cmd/eval` 均上报成功，Langfuse v2 observations 接口能查到 `agent.ask` / `eval.*` 根 span、`eino-assistant` AGENT、`ChatModel` GENERATION（含 `usageDetails`）与 `calculator/read_file` 等 TOOL span。
@@ -212,7 +212,7 @@ AgentEino/
 11. **错误恢复中间件会把审批中断吞掉**：`RecoverToolError` 原来把任何工具 err 都转成「工具报错」文本，`tool.StatefulInterrupt` 返回的中断信号也不例外，导致永远等不到审批。修法两层：审批中间件放外层（列表顺序 `[RequireApproval, RecoverToolError]`），并且 `RecoverToolError` 用 `compose.IsInterruptRerunError(err)` 识别并原样上抛中断信号。
 12. **中断的 Info 和 State 都会进 checkpoint**：两者在中断上下文里都是 `any`，自定义结构不注册 gob 名就会在保存 checkpoint 时报 `gob: type not registered for interface: agent.ApprovalRequest`；`ApprovalRequest`（给人看）和 `ApprovalState`（恢复时核对）都要 `schema.RegisterName[T](...)`。
 13. **HITL 三件套缺一不可**：`Runner` 要配 `CheckPointStore`、`Query` 要带 `adk.WithCheckPointID(cpID)`、恢复要用 `runner.ResumeWithParams(cpID, &adk.ResumeParams{Targets: {interruptID: 决定}})`；`Targets` 里没给到的中断点会重新挂起，正好用来处理「一条消息里多个工具同时等审批、逐个批准/拒绝」。默认拒绝时把说明作为工具结果返回（而不是报错），模型才会自然告诉用户「已取消」。
-14. **Langfuse 密钥填反 / 区域不对都是 401**：Public Key 现在是项目 ID 形态的 25 位串（如 `cmy3vi...`，不是 `pk-lf-` 开头），Secret Key 才是 `sk-lf-` 开头的 42 位串；实际踩过把 `sk-lf-` 填进 `LANGFUSE_PUBLIC_KEY`、把项目 ID 填进 `LANGFUSE_SECRET_KEY`，报 `401 Invalid credentials`。Langfuse Cloud 于 2026-11-16 下线了 v1 `/api/public/traces`，自查已入库要改用 `GET /api/public/v2/observations?fields=core,basic,usage&fromStartTime=...&toStartTime=...`（按 `traceId` 分组）。
+14. **Langfuse 密钥填反 / 区域不对都是 401**：Public Key 是 `pk-lf-` 开头的 42 位串（个别账号/旧版控制台给的是 25 位项目 ID 串，如 `cmy3vi...`，同样填在 `LANGFUSE_PUBLIC_KEY`），Secret Key 是 `sk-lf-` 开头的 42 位串。两者形态太像，实际踩过把 `sk-lf-` 填进 `LANGFUSE_PUBLIC_KEY`、把公钥填进 `LANGFUSE_SECRET_KEY`，或 Host 写成别的区域，报 `401 Invalid credentials`。自查用 `curl -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" "$LANGFUSE_HOST/api/public/projects"` 返回 200 即可；Langfuse Cloud 于 2026-11-16 下线了 v1 `/api/public/traces`，验证已入库要改用 `GET /api/public/v2/observations?fields=core,basic,usage&fromStartTime=...&toStartTime=...`（按 `traceId` 分组）。
 
 ## 下一步
 
