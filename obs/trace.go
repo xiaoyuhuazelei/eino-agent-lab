@@ -48,13 +48,19 @@ type Summary struct {
 	ToolNames   []string
 }
 
+// streamWaitTimeout 是 Summary/Close 等待后台流式回调的上限。
+// 正常流式调用在事件流结束前就已读到 EOF; 只有被取消/被遗弃的流可能永远收不到 EOF,
+// 不能让它把本轮统计或 CLI 退出卡住。
+const streamWaitTimeout = time.Second
+
 // Recorder 收集 Span 并逐条写入 JSONL 文件。
 type Recorder struct {
-	mu    sync.Mutex
-	file  *os.File
-	enc   *json.Encoder
-	spans []Span
-	wg    sync.WaitGroup // 流式回调: chunk 收完才落 span, Summary/Close 需等待
+	mu     sync.Mutex
+	file   *os.File
+	enc    *json.Encoder
+	spans  []Span
+	closed bool
+	wg     sync.WaitGroup // 流式回调: chunk 收完才落 span, Summary/Close 需等待
 }
 
 // NewRecorder 在 dir 下创建 trace-<id>.jsonl, dir 为空时只留内存。
@@ -83,13 +89,29 @@ func (discardWriter) Write(p []byte) (int, error) { return len(p), nil }
 
 // Close 关闭底层文件。
 func (r *Recorder) Close() error {
-	r.wg.Wait() // 等流式 span 落盘后再关文件
+	r.waitStreams() // 等流式 span 落盘后再关文件(超时则放弃未结束的流)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.closed = true
 	if r.file != nil {
 		return r.file.Close()
 	}
 	return nil
+}
+
+// waitStreams 等待后台流式协程收完; 超过上限说明有流被取消/遗弃后收不到 EOF, 返回 false 不再等。
+func (r *Recorder) waitStreams() bool {
+	done := make(chan struct{})
+	go func() {
+		r.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(streamWaitTimeout):
+		return false
+	}
 }
 
 // Handler 返回可直接传给 adk.WithCallbacks 的回调处理器。
@@ -221,13 +243,16 @@ func (r *Recorder) record(ctx context.Context, info *callbacks.RunInfo, output c
 func (r *Recorder) appendSpan(span Span) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closed {
+		return // 已 Close: 被取消的流迟到收完, 不再写入
+	}
 	r.spans = append(r.spans, span)
 	_ = r.enc.Encode(span)
 }
 
-// Spans 返回已记录的快照(等待流式回调的后台协程收完 chunk)。
+// Spans 返回已记录的快照(等待流式回调的后台协程收完, 最多等 streamWaitTimeout)。
 func (r *Recorder) Spans() []Span {
-	r.wg.Wait()
+	r.waitStreams()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]Span(nil), r.spans...)

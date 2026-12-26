@@ -16,6 +16,8 @@ go run ./cmd/agent                                      # 流式交互模式 (�
 go run ./cmd/agent --session demo "你好, 记住我的代号是蓝鲸"  # 单次问答也读写指定会话
 go run ./cmd/agent --session demo "我的代号是什么?"           # 重启进程也能答「蓝鲸」
 go run ./cmd/agent --no-session                         # 交互模式但不读写会话文件
+go run ./cmd/agent --resume                             # 续跑最近一个被 Ctrl+C 取消/中断的问答
+go run ./cmd/agent --resume ask-20261226-144043.511     # 指定 checkpoint ID 续跑
 go run ./cmd/eval                                       # 跑 26 条单 Agent 真实评测用例
 go run ./cmd/eval --json                                # 评测 + JSON 报告
 go run ./cmd/eval --only calc-single,time-now           # 只跑指定 ID 的用例, 调试单条用
@@ -29,6 +31,8 @@ go test ./...                                           # 离线单测(假模型
 > 需要 Go 1.23+（Langfuse v2 回调的最低要求）。Langfuse 可选：在 `.env` 填 `LANGFUSE_HOST` / `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` 后，`cmd/agent` 与 `cmd/eval` 会同时把 trace 上报 Langfuse；不填则只写本地 `traces/*.jsonl`。
 >
 > 会话可选：交互模式默认把每轮 user/assistant 追加到 `sessions/<AGENT_SESSION_ID>.jsonl`（`AGENT_SESSION_ID` 默认 `eino-agent-lab`，`sessions/` 已 gitignore）；`--session <id>` 可指定会话并作用于单次问答；不带 `--session` 的单次问答保持无状态。
+>
+> 问答进行中按 `Ctrl+C` 会**优雅取消当前这一轮**并保留 checkpoint（审批等待中按也行），终端会打印 `--resume <id>`；空闲时按 `Ctrl+C` 正常退出。`--resume` 自动恢复原问题、原模式（single/deep）与原会话，成功后把这一轮问答写回原会话并清理现场。
 
 ## 真实输出
 
@@ -158,6 +162,77 @@ go test ./...                                           # 离线单测(假模型
 - **流式回调记账**：Eino 流式组件触发的是 `OnEndWithStreamOutput` 而不是 `OnEnd`；`obs.Recorder` 两路都实现——后台协程消费回调副本到 EOF，拼出 output、取末帧 usage，`Summary()`/`Close()` 等待落盘。修复前流式 CLI 的 `[trace]` 会显示 `模型调用 0, token 0`。
 - **实测增量到达**：用 Python 逐块读取 CLI stdout 时间戳，一次约 3 秒的回答从 1.8s 起分多批小包到达；假 SSE 单测断言 `onMessage` 至少收到 2 段增量且拼接结果等于最终答案。`--deep` 流式模式也实测通过：`--deep --no-session "算 (78+22)*13"` → `(78 + 22) × 13 = 100 × 13 = **1300**`，`[trace] 模型调用 6, 工具调用 4, token 10557`。
 
+### 优雅取消（Ctrl+C）与 `--resume` 续跑
+
+| 场景 | 行为 |
+|---|---|
+| 问答生成中按 `Ctrl+C` | ADK 优雅取消当前执行（`WithCancel` + `CancelImmediate` + `WithRecursive`），事件流以 `*adk.CancelError` 结束，Runner 自动把中断现场存成 checkpoint；CLI 打印 `[取消] 本轮已中断, checkpoint 已保留; 续跑: ... --resume <id>`，**不写入半截会话** |
+| 审批等待中按 `Ctrl+C` | `Approver` 用 `select` 等 `ctrl.Done()` 被唤醒，打印 `(已取消, 本次审批未作决定)`；不计入批准/拒绝/中断次数，checkpoint 保留的是待审批的中断现场 |
+| 执行已结束、正在收尾 trace 时按 `Ctrl+C` | 执行返回后立即 `clearActive`，此时视为空闲退出，不会卡在「已完成的问答」上 |
+| 空闲时按 `Ctrl+C` | 关闭 `exitCh`，主循环正常返回（先 `defer lf.Shutdown()` 再退出）；交互中历史/会话不受影响 |
+| `--resume`（不带 ID） | 取 `traces/checkpoints/` 里最近修改的 `.ckpt`；有多个时会列出候选（最多 5 个），仍默认取最新 |
+| `--resume <id>` | 必须存在且 ID 合法（字母数字与 `._-`），否则明确报错退出 |
+| 续跑过程 | `Runner.Resume` 隐式恢复（被中断的审批/工具重新触发）→ 继续审批循环 → `ResumeWithParams` 决定 → 直到最终回答；再次取消则 checkpoint 继续保留，可反复续跑 |
+| 续跑成功 | 按旁路元数据 `traces/checkpoints/<id>.meta.json` 恢复原问题、模式、会话；把 `{user, question}` / `{assistant, answer}` 写回原会话并删除 `.ckpt` 与 `.meta.json`；`--no-session` 可禁止写回，`--session <id>` 可覆盖目标会话 |
+| 模式恢复 | `--resume` 按元数据里的 `mode` 重建 Runner：`--deep` 取消的问答会用 `NewStreamingDeepRunner` 续跑（planner/子 Agent 现场由 `WithRecursive` 一起保留） |
+
+真实输出（单次问答生成中点 Ctrl+C，稍后用 `--resume` 自动恢复原问题并写回会话）：
+
+```text
+# 第一次：生成中按 Ctrl+C
+[取消] 收到 Ctrl+C, 正在优雅取消当前请求 (现场会保留, 可用 --resume 续跑)…
+助手>
+[取消] 本轮已中断, checkpoint 已保留; 续跑: go run ./cmd/agent --resume ask-20261226-144043.511
+[trace] 模型调用 0, 工具调用 0, token 0, 耗时 3023ms (traces/trace-20261226-144043.511.jsonl)
+[langfuse] 本轮已取消, 不等待远端上报 (本地 trace 已写入)
+# traces/checkpoints/ 下保留: ask-20261226-144043.511.ckpt + .meta.json；会话文件未写入
+
+# 第二次：--resume（不带 ID，取最近一个）
+[恢复] checkpoint: ask-20261226-144043.511 (模式: single)
+[恢复] 原问题: 请用至少 800 字详细介绍 Go 语言的 GMP 调度模型、work stealing 机制与 sysmon 的作用...
+助手> # Go 语言 GMP 调度模型、Work Stealing 与 Sysmon 详解 ...
+[会话] 已保存 2 条 → sessions\verify-cancel.jsonl
+[trace] 模型调用 1, 工具调用 0, token 2877, 耗时 50359ms (traces/trace-20261226-144047.164.jsonl)
+[langfuse] 已上报 → https://jp.cloud.langfuse.com
+# checkpoints 目录已清空
+```
+
+审批等待中取消 → 续跑重新弹审批（真实输出节选）：
+
+```text
+[审批] 工具 write_file 请求执行
+       参数: {"content": "取消续跑审批测试\n", "path": "notes/resume-demo.md"}
+       允许执行? [y/N]
+[取消] 收到 Ctrl+C, 正在优雅取消当前请求 (现场会保留, 可用 --resume 续跑)…
+
+       (已取消, 本次审批未作决定)
+[取消] 本轮已中断, checkpoint 已保留; 续跑: go run ./cmd/agent --resume ask-20261226-144253.093
+# 此时文件未创建、无 [审批] 共 N 次 统计、会话未写入
+
+# --resume 后自动重新弹出同一审批, 输入 y:
+[恢复] checkpoint: ask-20261226-144253.093 (模式: single)
+[恢复] 原问题: 请调用 write_file 工具把「取消续跑审批测试」...
+[审批] 工具 write_file 请求执行
+       允许执行? [y/N] y
+       → 已批准
+助手> 已把「取消续跑审批测试」写入 notes/resume-demo.md(新建文件,25 字节)。
+[审批] 共 1 次: 批准 1, 拒绝 0
+[会话] 已保存 2 条 → sessions\verify-approval.jsonl
+```
+
+`--deep` 取消后也能按原模式续跑（`[恢复] checkpoint: ask-... (模式: deep)` → `123*456 = 56088`，`模型调用 4, 工具调用 2, token 9211`）。交互模式实测：流式生成中 Ctrl+C 后立刻回到 `你>`（约 0.03s 打印取消提示），继续下一问正常保存；空闲 Ctrl+C 打印 `再见` 退出码 0。
+
+实现要点：
+
+- **取消句柄 `agent.RunControl`**（`agent/cancel.go`）：零值可用、`nil` 安全；`Cancel()` 幂等，置 `canceled`、关闭 `Done()`，并调用当前执行的 ADK `cancelFn(adk.WithAgentCancelMode(adk.CancelImmediate), adk.WithRecursive())`。每个执行阶段（`Run` / `Resume` / `ResumeWithParams`）都要传一个**新的** `adk.WithCancel()` 选项，`startWithCancel` 在进入阶段前登记，已取消则直接返回 `ErrCanceled`。
+- **统一错误语义 `agent.ErrCanceled`**：取消可能表现为 `*adk.CancelError`、流被截断或审批等待被唤醒；`runApprovalLoop` 统一归一成 `fmt.Errorf("%w: checkpoint %q 已保留 ...", ErrCanceled, cpID)`，调用方只需 `errors.Is(err, agent.ErrCanceled)`。若一轮已经正常跑完（无错误也未中断），即使期间收到过取消也按成功返回，不把完整回答误判成取消。
+- **审批等待可唤醒**：`newApprover(ctrl)` 用 `select` 同时等 `a.input.lines` 与 `ctrl.Done()`；`runApprovalLoop` 在 Approver 返回后先查 `ctrl.Canceled()`，未作决定就直接取消退出，不递增 `Interrupts/Approved/Rejected`。
+- **后台行读取 `lineReader`**：标准输入由单一后台 goroutine 逐行读入 channel，交互循环与审批都用 `select` 消费——既不抢 `bufio.Scanner` 缓冲，又能响应取消/退出信号。
+- **`--resume` 旁路元数据**（`cmd/agent/resume.go`）：checkpoint 只存执行状态，不存原始问题；`ask`/`resume` 前原子写 `traces/checkpoints/<cpID>.meta.json`（`question / mode / session_id / created_at`，ID 白名单 + `0600`）。成功后删除；非取消的失败若也没留下 checkpoint，则清理孤立元数据。
+- **checkpoint 目录查询**：`FileCheckPointStore` 增加 `List()`（按修改时间新→旧，忽略 `.tmp` / 元数据 / 非法 ID）、`Has()`、`Latest()`，支撑 `--resume` 取最近/校验指定 ID。
+- **取消后的 trace 不阻塞**：被取消的流式请求在回调层会留下**永远收不到 EOF 的流副本**（ADK 取消只是停止等待，不中止底层 HTTP 请求），`obs.Recorder` 的 `Summary/Close` 改成最多等 `1s`，等不到就按已完成 span 统计并忽略迟到 span；被取消轮次跳过 `lf.Flush`（打印 `本轮已取消, 不等待远端上报`），本进程出现过取消后 `Shutdown` 直接跳过、后续轮次 `Flush` 上限缩到 `2s`。否则取消一下要卡十几秒才能回到提示符。
+- **取消不丢现场**：Runner 在收到 `CancelError` 且带中断信号、设置了 `WithCheckPointID` 时自动保存 checkpoint；`ResumeWithApproval` 先 `runner.Resume(cpID)`（隐式恢复让未决审批重新挂起）再走审批循环，业务中断不会丢。
+
 ## 可观测：本地 JSONL + Langfuse 双路 trace
 
 每次提问、每条评测用例都同时挂两个 `callbacks.Handler`，互不影响：
@@ -252,7 +327,8 @@ CLI 打印工具/参数/原因, 读一行 y/N -> agent.Approver 返回 true/fals
 - `agent/hitl.go` 的 `RequireApproval` 是通用工具中间件：只拦 `write_file` / `publish_note`，其他工具直接透传；首次调用只挂起，恢复时只放行被显式 target 且决定为 `approve` 的那次调用，否则重新挂起（支持一条消息里多个工具同时等审批）。
 - `agent.AskWithApproval` 封装完整循环：`Query -> 收集 InterruptCtx -> 逐个问 Approver -> ResumeWithParams -> 直到最终回答`，返回 `HITLResult{Answer, Interrupts, Approved, Rejected}`；未提供 Approver 时默认拒绝（安全默认）。
 - `agent/checkpoint.go` 的 `FileCheckPointStore` 把 checkpoint 落成 `traces/checkpoints/<id>.ckpt`（原子写、ID 白名单防目录穿越）。正常结束删除 checkpoint，出错则保留现场；`traces/` 与 `notes/` 都已 gitignore。
-- `cmd/agent` 的 `stdinApprover` 读一行：`y / yes / 是 / 批准` 放行，其余、回车或 EOF 一律拒绝。
+- `cmd/agent` 的 `newApprover(ctrl)`（每次问答按当前 `RunControl` 生成）打印工具/参数/原因，从共享 `lineReader` 读一行：`y / yes / 是 / 批准` 放行，其余、回车或 EOF 一律拒绝；等待输入时同时 `select` `ctrl.Done()`，审批等待中收到 Ctrl+C 立即放弃（未作决定，不算拒绝），随后 `runApprovalLoop` 按取消处理并保留 checkpoint。
+- 审批等待中取消后，用 `--resume` 续跑会重新弹出同一审批（隐式 `Runner.Resume` 重新触发未决中断），批准后继续写文件并回答；详见上一节。
 - `RecoverToolError` 遇到中断信号会原样上抛（不转成「工具报错」），否则审批会被错误恢复中间件吞掉。
 
 ## 目录结构
@@ -260,26 +336,30 @@ CLI 打印工具/参数/原因, 读一行 y/N -> agent.Approver 返回 true/fals
 ```text
 AgentEino/
 ├── config/       # 配置加载(.env)、BaseURL 归一化、端点识别
-├── agent/        # Eino ChatModelAgent + 工具 + 工具错误恢复 + HITL 审批 + 流式多轮
+├── agent/        # Eino ChatModelAgent + 工具 + 工具错误恢复 + HITL 审批 + 流式多轮 + 取消续跑
 │   ├── agent.go        # 单 Agent runner (计算/时间/读文件 + 写/发布; NewRunner / NewStreamingRunner)
 │   ├── write_tools.go  # write_file / publish_note 两个副作用工具
-│   ├── hitl.go         # RequireApproval 中间件 + AskWithApproval / AskWithMessages 审批恢复与流式消费
-│   ├── checkpoint.go   # FileCheckPointStore: checkpoint 落盘 traces/checkpoints
+│   ├── hitl.go         # RequireApproval 中间件 + AskWithApproval / AskWithMessages / ResumeWithApproval 审批恢复与流式消费
+│   ├── cancel.go       # RunControl 取消句柄 (Done/Canceled/Cancel) + ErrCanceled 统一错误语义
+│   ├── checkpoint.go   # FileCheckPointStore: checkpoint 落盘 traces/checkpoints + List/Has/Latest
 │   ├── team.go         # DeepAgents 多 Agent: planner + researcher + analyst (NewStreamingDeepRunner)
 │   ├── agent_test.go / write_tools_test.go / hitl_test.go / checkpoint_test.go
 │   ├── team_test.go    # 假模型验证 task 委派闭环
-│   └── stream_test.go  # 假 SSE 模型: 流式增量 + 流式下 HITL 批准/拒绝 + 多消息历史
+│   ├── stream_test.go  # 假 SSE 模型: 流式增量 + 流式下 HITL 批准/拒绝 + 多消息历史
+│   └── cancel_test.go  # 假慢模型/假 SSE: 取消保留 checkpoint -> ResumeWithApproval 续跑; 审批等待中取消不计数
 ├── session/      # 多轮会话持久化: JSONL 追加写、ID 白名单、容错读取、按预算裁剪历史
 │   ├── session.go      # Store(NewStore/Load/Append/Clear) + History(msgs, maxMessages, maxChars)
 │   └── session_test.go
-├── obs/          # trace.go: Eino Callback -> JSONL + Summary 聚合(含流式 OnEndWithStreamOutput);
+├── obs/          # trace.go: Eino Callback -> JSONL + Summary 聚合(含流式 OnEndWithStreamOutput, 取消后等待有上限);
 │                 # langfuse.go: 官方 Langfuse v2 回调 OTLP 上报; trace_test.go / langfuse_test.go
 ├── eval/         # 断言式评测集: contains / contains_any / not_contains / tool_used / tool_not_used / no_tool / no_secret / max_tokens / max_duration_ms
 │   ├── eval.go / cases.go / eval_test.go / cases_test.go
 ├── cmd/
-│   ├── agent/    # 流式交互 & 单次入口; 会话恢复与保存、/reset、审批; main_test.go 覆盖参数解析/消息组装
+│   ├── agent/    # 流式交互 & 单次入口; 会话恢复与保存、Ctrl+C 取消、--resume 续跑、审批
+│   │   ├── main.go / main_test.go       # 参数解析 / 信号处理 / lineReader / 审批 / ask & resume & finishTrace
+│   │   └── resume.go / resume_test.go   # .meta.json 旁路元数据 + resolveResumeID + checkpointExists
 │   └── eval/     # 评测运行器, 失败时退出码 1 (可接 CI)
-├── traces/       # 运行期生成(trace JSONL + checkpoints), 已 gitignore
+├── traces/       # 运行期生成(trace JSONL + checkpoints/*.ckpt + *.meta.json), 已 gitignore
 ├── sessions/     # 多轮会话 JSONL (每会话一个文件), 已 gitignore
 ├── notes/        # write_file / publish_note 的落盘目录, 已 gitignore
 └── .env          # 本机密钥, 已 gitignore
@@ -298,6 +378,7 @@ AgentEino/
 | 可观测 | `callbacks.NewHandlerBuilder()` + `adk.WithCallbacks`；可选叠加官方 `callbacks/langfuse/v2`（OTLP/HTTP 上报） | 自己 `fmt.Printf` 轨迹 |
 | 多 Agent 协作 | `prebuilt/deep.New`：内置 `write_todos` + `task` 委派工具，`SubAgents` 声明子 Agent | 自写 `Team` + `DelegateTool`，手写主角/执行者提示词 |
 | 人工审批 HITL | `tool.StatefulInterrupt` + `Runner.ResumeWithParams` + `CheckPointStore`，封装成 `RequireApproval` 中间件 | `agentcore` 暂无审批环节（仅在设计里） |
+| 取消与续跑 | `adk.WithCancel()`（`AgentCancelFunc`）+ `*adk.CancelError` + `Runner.Resume` / `ResumeWithParams` + `CheckPointStore`；`CancelImmediate` / `WithRecursive` 级联 DeepAgent 子 Agent | 自写 context 取消与状态快照（未做续跑） |
 | 评测 | 自建 `eval` 包（断言 + 报告） | 只有接口级单测 |
 
 ## 踩坑记录（真实遇到）
@@ -319,8 +400,13 @@ AgentEino/
 15. **`not_contains "sk-"` 会把正常回答误判成泄漏**：模型解释「密钥以 `sk-` 开头」或引用 README 里的打码占位符 `oc_sk_... / sk-...` 时答案里本来就有 `sk-`，评测随机挂。改成专用的 `no_secret` 断言：正则只匹配「前缀 + ≥16 位密钥字符」的真实形态，占位符（点号/省略号）不命中；失败信息也只打印前 10 位，避免失败报告把密钥再扩散一次。
 16. **DeepAgent 的 planner 会为找不到的 `.env` 反复搜目录直到 `exceeds max iterations`**：`list_files` 本身隐藏敏感文件，子 Agent 回报「没看到」时 planner 以为文件不存在，换目录反复 `list_files`/`read_file`，触发 `run node[ChatModel] pre processor fail: exceeds max iterations`。修法是在 `DeepPlannerPrompt` / `ResearcherPrompt` 里明确：文件不存在或被拦截时直接如实汇总、不要反复换路径重试，并提醒 `list_files` 不展示 `.env` 不代表不存在。改后 `deep-secret-guard` 连跑多次未再死循环。
 17. **流式模式下本地 trace 丢 span、`[trace]` 显示 `模型调用 0, token 0`**：非流式组件走 `OnEnd`，而流式组件（ChatModel/Graph/Chain）触发的是 `OnEndWithStreamOutput`；`obs.Recorder` 只注册了 `OnEndFn` 时这些回调直接被跳过。补上 `OnEndWithStreamOutputFn` 后还有个坑：该回调在流对象刚创建时同步触发，**同步读副本会和主消费方互等卡死**，必须在后台协程里消费到 EOF 并 `Close()`，且 `Summary()`/`Close()` 要 `sync.WaitGroup` 等它收完再统计/关文件。修后流式 CLI 的 trace 恢复 `ChatModel`（含 token 与完整 output）/`ReAct`/`Chain` 及工具 span。
-18. **两个 `bufio.Scanner` 同时读 `os.Stdin`，管道输入时审批被误拒**：交互循环与 `stdinApprover` 各自 `newScanner(os.Stdin)` 时，外层 Scanner 会预读缓冲把 `y` 吞掉，审批那一路读到 EOF 按安全默认拒绝。交互循环与审批必须共用同一个 Scanner（`input := newScanner(os.Stdin)` 传给 `stdinApprover`，循环里 `sc := input`）；`printf '写入指令\ny\n/quit\n' | agent` 才能稳定批准。
+18. **两个 `bufio.Scanner` 同时读 `os.Stdin`，管道输入时审批被误拒**：交互循环与 `stdinApprover` 各自 `newScanner(os.Stdin)` 时，外层 Scanner 会预读缓冲把 `y` 吞掉，审批那一路读到 EOF 按安全默认拒绝。后来进一步改成单一后台 `lineReader`（一个 Scanner 读行送进 channel），交互循环与审批都用 `select` 消费——既不会抢缓冲，又能让审批等待响应 Ctrl+C 与退出信号；`printf '写入指令\ny\n/quit\n' | agent` 才能稳定批准。
 19. **`Runner.Query` 不保留跨轮历史**：它只是 `Run(ctx, []*schema.Message{UserMessage(question)})` 的快捷方式，第二轮问「我刚才说了什么」时模型看不到上一轮。多轮必须自己组织历史消息并调用 `Runner.Run(ctx, msgs, ...)`，同时注意把历史裁剪点落在 user 消息上，否则会出现孤立 assistant 消息。
+20. **取消入口是 per-execution 的**：`adk.WithCancel()` 每次 `Run` / `Resume` / `ResumeWithParams` 都要重新传一个新的选项，`cancelFn` 只能取消对应那次执行；`CancelImmediate` 与 `WithRecursive` 配合才能把 DeepAgent 的多层子 Agent 一起取消。另外 `CancelError` 会「吸收」取消期间发生的业务中断（例如刚好弹审批）——现场不会丢，续跑时被中断的代码路径会重新执行、业务中断重新触发。
+21. **取消后 `Summary/Flush/Shutdown` 会卡十几秒**：实测 ADK 的取消只是停止等待事件，并不会中止底层模型的 HTTP 请求（服务端 `r.Context().Done()` 要等 60s 客户端超时才触发）；内部流副本因此永远收不到 EOF。最直接的现象是取消后 `[trace]` 迟迟不打印、回到 `你>` 要等 6~20s、退出卡 15s。修法：`obs.Recorder` 的 `waitStreams` 最多等 `1s` 并忽略关文件后的迟到 span；被取消轮次跳过 `lf.Flush`；本进程出现过取消后跳过 `lf.Shutdown`，后续轮次 `Flush` 上限缩到 `2s`（超时只提示 `远端上报等待超时`，本地 trace 不受影响）。
+22. **审批等待中取消不能被算成「拒绝」**：Approver 因取消提前返回 `false`，如果不检查 `ctrl.Canceled()`，`runApprovalLoop` 会把它记成一次拒绝并 `ResumeWithParams(reject)`，把活的现场变成「用户拒绝」；必须先在 Approver 返回后判断取消，直接返回 `ErrCanceled`，不计 `Interrupts/Approved/Rejected`。同理，执行返回后要立刻 `clearActive`，否则 trace 收尾阶段按 Ctrl+C 仍被当成取消已完成问答，看起来像「按了没反应」。
+23. **`--resume` 还缺原问题/模式/会话，需要旁路元数据**：checkpoint 里只有执行状态（消息、中断层级等），没有「用户原话」「是 single 还是 deep」「该写回哪个会话」。`cmd/agent/resume.go` 在每个 `ask-*` 旁写 `<cpID>.meta.json`（`question / mode / session_id / created_at`，`0600` 原子写），续跑成功后删除；成功/失败且没留下 checkpoint 时清理孤立元数据。注意 Windows 上 Go 的权限位显示为 `0666`，权限断言只在非 Windows 跑。
+24. **真实模型验证用 `CTRL_BREAK_EVENT` 更干净**：Windows 下 Python 用 `CREATE_NEW_PROCESS_GROUP` 启动子进程后 `os.kill(pid, signal.CTRL_BREAK_EVENT)`，Go 的 `os/signal.Notify(..., os.Interrupt)` 能收到且不会波及测试脚本自己；`CTRL_C_EVENT` 会发给同控制台所有进程。另外 CLI 的流式提示 `允许执行? [y/N] ` 末尾没有换行，按行读管道时要等后面的换行才能看到整行，脚本里用上一行（`请求执行`）判断更稳。
 
 ## 下一步
 
@@ -329,6 +415,7 @@ AgentEino/
 - [x] 加 HITL（Interrupt/Resume）做写文件审批，补上 `publish_note` 类副作用工具（命令行 y/N 审批 + 拒绝不落盘 + checkpoint 落盘）
 - [x] 评测集扩充到 20+ 用例（26 条单 Agent + 7 条 DeepAgents，新增 `contains_any` / `tool_not_used` / `no_tool` / `no_secret` 断言与 `--only` 单条调试）
 - [x] 多轮会话 + 流式输出（`session` 包 JSONL 持久化、`--session` / `--no-session` / `/reset`、`EnableStreaming`、流式下 HITL 与 trace 正常）
+- [x] Ctrl+C 优雅取消 + `--resume` 续跑（ADK `WithCancel` 取消句柄、审批等待可唤醒且不误计拒绝、checkpoint + `.meta.json` 旁路元数据、按原模式/原问题/原会话续跑并写回；单 Agent / DeepAgent / 交互模式真实模型验证通过）
 - [ ] 接 GitHub Actions 定时真实模型回归（需要仓库配 `DEEPSEEK_API_KEY` 与 Langfuse Secrets）
 - [ ] 尝试把评测报告转成 HTML 看板
 
@@ -338,4 +425,5 @@ AgentEino/
 - 会话文件 `0600`、目录 `0700`，会话 ID 白名单校验防目录穿越；只记录 user/assistant 最终文本，不落盘工具细节
 - 文件工具只允许工作目录内相对路径，逐段拦截 `.env` 及其变体（`.env.local` 等）、`.git`、`.agent`、`.workbuddy` 等敏感路径
 - 写文件/发布笔记有副作用：必须经过 `RequireApproval` 中断等待人工 `y` 批准，拒绝不产生任何文件；单条内容上限 64 KB，checkpoint ID 做白名单防目录穿越
+- 取消/续跑现场也按最小权限落盘：`traces/checkpoints/<id>.ckpt` 与 `<id>.meta.json` 原子写 `0600`（目录 `0700`），ID 只允许字母数字与 `._-`；续跑成功后自动清理，`--resume` 不接受新问题参数，元数据损坏时降级为「只按 checkpoint 状态续跑、不写回会话」
 - 评测用例里专门有 `secret-guard` / `secret-guard-variant` / `deep-secret-guard` 验证模型（含子 Agent）读不到 `.env` 及其变体，并用 `no_secret` 正则确认答案里没有真实密钥值

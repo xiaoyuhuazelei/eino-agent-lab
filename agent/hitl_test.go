@@ -143,7 +143,7 @@ func TestHITLWriteFileApproveAndReject(t *testing.T) {
 			}
 			var streamed []string
 			res, err := agent.AskWithApproval(context.Background(), runner, store, "cp-hitl-1",
-				"把 # 你好 / HITL 测试 写入 notes/hello.md", approver, func(s string) { streamed = append(streamed, s) })
+				"把 # 你好 / HITL 测试 写入 notes/hello.md", approver, func(s string) { streamed = append(streamed, s) }, nil)
 			if err != nil {
 				t.Fatalf("AskWithApproval 失败: %v", err)
 			}
@@ -225,7 +225,7 @@ func TestHITLMultipleInterruptsMixedDecisions(t *testing.T) {
 		return false
 	}
 	res, err := agent.AskWithApproval(context.Background(), runner, store, "cp-hitl-2",
-		"写 notes/one.md 并发布一篇笔记", approver, nil)
+		"写 notes/one.md 并发布一篇笔记", approver, nil, nil)
 	if err != nil {
 		t.Fatalf("AskWithApproval 失败: %v", err)
 	}
@@ -269,7 +269,7 @@ func TestHITLDefaultRejectWithoutApprover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := agent.AskWithApproval(context.Background(), runner, store, "cp-hitl-3", "写文件", nil, nil)
+	res, err := agent.AskWithApproval(context.Background(), runner, store, "cp-hitl-3", "写文件", nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,12 +283,12 @@ func TestHITLDefaultRejectWithoutApprover(t *testing.T) {
 
 // TestHITLRequiresStore 没有 checkpoint 存储时无法安全恢复, 应直接报错。
 func TestHITLRequiresStore(t *testing.T) {
-	if _, err := agent.AskWithApproval(context.Background(), nil, nil, "cp", "q", nil, nil); err == nil {
+	if _, err := agent.AskWithApproval(context.Background(), nil, nil, "cp", "q", nil, nil, nil); err == nil {
 		t.Error("缺少 runner/store 应报错")
 	}
 	root := t.TempDir()
 	cfg := config.Config{APIKey: "k", BaseURL: "http://127.0.0.1:1", Model: "fake", Root: root}
-	if _, err := agent.AskWithApproval(context.Background(), nil, agent.CheckPointStoreFor(cfg), "cp", "q", nil, nil); err == nil {
+	if _, err := agent.AskWithApproval(context.Background(), nil, agent.CheckPointStoreFor(cfg), "cp", "q", nil, nil, nil); err == nil {
 		t.Error("缺少 runner 应报错")
 	}
 }

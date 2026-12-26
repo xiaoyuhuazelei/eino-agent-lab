@@ -67,3 +67,37 @@ func TestRecorderStreamingSpan(t *testing.T) {
 		t.Errorf("Close: %v", err)
 	}
 }
+
+// TestRecorderDoesNotBlockOnAbandonedStream 被取消/遗弃的流永远收不到 EOF,
+// Summary/Close 不能因此无限等待(只等超时后按已完成 span 统计)。
+func TestRecorderDoesNotBlockOnAbandonedStream(t *testing.T) {
+	rec, err := obs.NewRecorder("", "")
+	if err != nil {
+		t.Fatalf("NewRecorder: %v", err)
+	}
+	h := rec.Handler()
+	info := &callbacks.RunInfo{Component: components.ComponentOfChatModel, Name: "ChatModel", Type: "OpenAI"}
+	ctx := h.OnStart(context.Background(), info, nil)
+
+	reader, writer := schema.Pipe[callbacks.CallbackOutput](1)
+	defer writer.Close() // 测试结束时释放后台协程
+	// 不发送任何 chunk、也不关闭 writer: 模拟取消后被遗弃的流
+	h.OnEndWithStreamOutput(ctx, info, reader)
+
+	start := time.Now()
+	s := rec.Summary()
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Errorf("Summary 被未结束的流阻塞了 %v, 应在上限后返回", elapsed)
+	}
+	if s.Spans != 0 || s.ModelCalls != 0 {
+		t.Errorf("未结束的流不应计入已完成 span: %+v", s)
+	}
+
+	start = time.Now()
+	if err := rec.Close(); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Errorf("Close 被未结束的流阻塞了 %v", elapsed)
+	}
+}

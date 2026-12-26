@@ -106,36 +106,95 @@ type pendingApproval struct {
 //	Query -> 收到 InterruptCtx -> 逐个人工审批(Approver) -> ResumeWithParams(approve/reject) -> 直到最终回答
 //
 // cpID 是本次执行的 checkpoint 键(需符合 FileCheckPointStore 的 ID 规则)。
-// 正常完成后会删除对应 checkpoint; 出错时保留现场便于排查。
+// 正常完成后会删除对应 checkpoint; 出错或被取消时保留现场便于排查与 --resume 续跑。
 //
 // onMessage 是回答文本回调: 非流式 Runner 每收到一条 assistant 消息回调一次完整文本;
 // 流式 Runner(RunnerConfig.EnableStreaming=true)按增量片段回调, 拼接起来才是完整文本。
 // 无论是否流式, 最终完整文本都在 HITLResult.Answer 里。
+//
+// ctrl 可为 nil(不启用外部取消); 传入 *RunControl 后, 调用 ctrl.Cancel() 会优雅取消本轮,
+// 返回满足 errors.Is(err, ErrCanceled) 的错误, checkpoint 保留。
 func AskWithApproval(ctx context.Context, runner *adk.Runner, store adk.CheckPointStore, cpID, question string,
-	approver Approver, onMessage func(string), opts ...adk.AgentRunOption) (*HITLResult, error) {
-	return AskWithMessages(ctx, runner, store, cpID, []*schema.Message{schema.UserMessage(question)}, approver, onMessage, opts...)
+	approver Approver, onMessage func(string), ctrl *RunControl, opts ...adk.AgentRunOption) (*HITLResult, error) {
+	return AskWithMessages(ctx, runner, store, cpID, []*schema.Message{schema.UserMessage(question)}, approver, onMessage, ctrl, opts...)
 }
 
 // AskWithMessages 与 AskWithApproval 相同, 但直接接收完整对话历史(多轮会话:
 // 依次 user/assistant/user... 的消息列表, 最后一条是本轮用户输入)。
 func AskWithMessages(ctx context.Context, runner *adk.Runner, store adk.CheckPointStore, cpID string,
-	msgs []*schema.Message, approver Approver, onMessage func(string), opts ...adk.AgentRunOption) (*HITLResult, error) {
-	if runner == nil {
-		return nil, errors.New("runner 不能为空")
-	}
-	if store == nil {
-		return nil, errors.New("HITL 需要 CheckPointStore 保存中断现场")
+	msgs []*schema.Message, approver Approver, onMessage func(string), ctrl *RunControl, opts ...adk.AgentRunOption) (*HITLResult, error) {
+	if err := validateRunParams(runner, store, cpID); err != nil {
+		return nil, err
 	}
 	if len(msgs) == 0 {
 		return nil, errors.New("对话消息不能为空")
 	}
-	res := &HITLResult{}
-	runOpts := append([]adk.AgentRunOption{}, opts...)
-	runOpts = append(runOpts, adk.WithCheckPointID(cpID))
+	start := func(runOpts []adk.AgentRunOption) (*adk.AsyncIterator[*adk.AgentEvent], error) {
+		return runner.Run(ctx, msgs, runOpts...), nil
+	}
+	return runApprovalLoop(ctx, runner, store, cpID, start, approver, onMessage, ctrl, opts...)
+}
 
-	iter := runner.Run(ctx, msgs, runOpts...)
+// ResumeWithApproval 从 checkpoint 续跑被取消/中断的问答:
+//   - 先 Runner.Resume(隐式恢复) 让未决的业务中断(审批/工具)重新触发, 再逐个交给 Approver;
+//   - 审批后 ResumeWithParams 继续执行到最终回答;
+//   - 正常结束删除 checkpoint; 再次被取消则保留 checkpoint 可继续续跑。
+func ResumeWithApproval(ctx context.Context, runner *adk.Runner, store adk.CheckPointStore, cpID string,
+	approver Approver, onMessage func(string), ctrl *RunControl, opts ...adk.AgentRunOption) (*HITLResult, error) {
+	if err := validateRunParams(runner, store, cpID); err != nil {
+		return nil, err
+	}
+	if _, ok, err := store.Get(ctx, cpID); err != nil {
+		return nil, fmt.Errorf("读取 checkpoint 失败: %w", err)
+	} else if !ok {
+		return nil, fmt.Errorf("checkpoint %q 不存在", cpID)
+	}
+	start := func(runOpts []adk.AgentRunOption) (*adk.AsyncIterator[*adk.AgentEvent], error) {
+		return runner.Resume(ctx, cpID, runOpts...)
+	}
+	return runApprovalLoop(ctx, runner, store, cpID, start, approver, onMessage, ctrl, opts...)
+}
+
+func validateRunParams(runner *adk.Runner, store adk.CheckPointStore, cpID string) error {
+	if runner == nil {
+		return errors.New("runner 不能为空")
+	}
+	if store == nil {
+		return errors.New("HITL 需要 CheckPointStore 保存中断现场")
+	}
+	if cpID == "" {
+		return errors.New("checkpoint ID 不能为空")
+	}
+	return nil
+}
+
+// agentStarter 启动一次执行(Run / Resume / ResumeWithParams)并返回事件迭代器。
+type agentStarter func(runOpts []adk.AgentRunOption) (*adk.AsyncIterator[*adk.AgentEvent], error)
+
+// runApprovalLoop 是 Ask 与 Resume 共用的「执行 -> 审批 -> 恢复」循环。
+func runApprovalLoop(ctx context.Context, runner *adk.Runner, store adk.CheckPointStore, cpID string,
+	start agentStarter, approver Approver, onMessage func(string), ctrl *RunControl, opts ...adk.AgentRunOption) (*HITLResult, error) {
+	res := &HITLResult{}
+	baseOpts := make([]adk.AgentRunOption, 0, len(opts)+1)
+	baseOpts = append(baseOpts, opts...)
+	baseOpts = append(baseOpts, adk.WithCheckPointID(cpID))
+
 	for {
+		iter, err := startWithCancel(ctx, start, baseOpts, ctrl)
+		if err != nil {
+			if errors.Is(err, ErrCanceled) || ctrl.Canceled() {
+				return res, canceledError(cpID, err)
+			}
+			return res, err
+		}
 		pending, interrupted, err := consumeHITL(iter, res, onMessage)
+		ctrl.detachCancel()
+		if ctrl.Canceled() && (err != nil || interrupted) {
+			// 取消可能表现为 CancelError、ErrStreamCanceled 或中断点被吸收成 CancelError;
+			// 统一归一成 ErrCanceled, checkpoint 已由 Runner 在取消/中断时落盘。
+			// 若这次执行已经正常跑完(无错误也未中断), 则仍按成功返回, 避免把完整回答误判成取消。
+			return res, canceledError(cpID, err)
+		}
 		if err != nil {
 			return res, err
 		}
@@ -147,9 +206,16 @@ func AskWithMessages(ctx context.Context, runner *adk.Runner, store adk.CheckPoi
 		}
 		targets := make(map[string]any, len(pending))
 		for _, p := range pending {
+			if ctrl.Canceled() {
+				return res, canceledError(cpID, nil)
+			}
 			approved := false
 			if approver != nil {
 				approved = approver(p.req)
+			}
+			// Approver 可能因 Ctrl+C 提前返回: 此时不把「未作决定」当成拒绝, 直接保留现场退出。
+			if ctrl.Canceled() {
+				return res, canceledError(cpID, nil)
 			}
 			res.Interrupts++
 			if approved {
@@ -160,9 +226,9 @@ func AskWithMessages(ctx context.Context, runner *adk.Runner, store adk.CheckPoi
 				targets[p.id] = DecisionReject
 			}
 		}
-		iter, err = runner.ResumeWithParams(ctx, cpID, &adk.ResumeParams{Targets: targets}, runOpts...)
-		if err != nil {
-			return res, fmt.Errorf("恢复执行失败: %w", err)
+		resumeTargets := targets
+		start = func(runOpts []adk.AgentRunOption) (*adk.AsyncIterator[*adk.AgentEvent], error) {
+			return runner.ResumeWithParams(ctx, cpID, &adk.ResumeParams{Targets: resumeTargets}, runOpts...)
 		}
 	}
 
@@ -173,6 +239,27 @@ func AskWithMessages(ctx context.Context, runner *adk.Runner, store adk.CheckPoi
 		_ = del.Delete(ctx, cpID)
 	}
 	return res, nil
+}
+
+// startWithCancel 为一次执行挂上独立的 ADK 取消上下文(每次 Run/Resume 都需要新的),
+// 并在 ctrl 上登记取消入口; 若执行前已被取消则直接返回 ErrCanceled。
+func startWithCancel(ctx context.Context, start agentStarter, baseOpts []adk.AgentRunOption, ctrl *RunControl) (*adk.AsyncIterator[*adk.AgentEvent], error) {
+	if ctrl.Canceled() {
+		return nil, ErrCanceled
+	}
+	cancelOpt, cancelFn := adk.WithCancel()
+	runOpts := make([]adk.AgentRunOption, 0, len(baseOpts)+1)
+	runOpts = append(runOpts, baseOpts...)
+	runOpts = append(runOpts, cancelOpt)
+	if !ctrl.attachCancel(cancelFn) {
+		return nil, ErrCanceled
+	}
+	iter, err := start(runOpts)
+	if err != nil {
+		ctrl.detachCancel()
+		return nil, err
+	}
+	return iter, nil
 }
 
 // consumeHITL 消费一次运行的事件流, 收集 assistant 文本与待审批中断点。

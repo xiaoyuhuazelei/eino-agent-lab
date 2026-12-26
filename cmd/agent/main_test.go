@@ -45,6 +45,31 @@ func TestParseArgs(t *testing.T) {
 			in:   []string{"--deep", "--mode=core", "hi"},
 			want: cliOptions{mode: "single", args: []string{"hi"}},
 		},
+		{
+			name: "resume 取最近",
+			in:   []string{"--resume"},
+			want: cliOptions{mode: "single", resume: true},
+		},
+		{
+			name: "resume 指定 ID 与 deep",
+			in:   []string{"--resume", "ask-20261226-101010.000", "--deep"},
+			want: cliOptions{mode: "deep", resume: true, resumeID: "ask-20261226-101010.000"},
+		},
+		{
+			name: "resume= 写法与 no-session",
+			in:   []string{"--resume=ask-1", "--no-session"},
+			want: cliOptions{mode: "single", resume: true, resumeID: "ask-1", noSession: true},
+		},
+		{
+			name: "resume 后跟选项不吞为 ID",
+			in:   []string{"--resume", "--no-session"},
+			want: cliOptions{mode: "single", resume: true, noSession: true},
+		},
+		{
+			name: "resume 后的多余单词留给 main 报错",
+			in:   []string{"--resume", "ask-1", "你好"},
+			want: cliOptions{mode: "single", resume: true, resumeID: "ask-1", args: []string{"你好"}},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

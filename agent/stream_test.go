@@ -172,7 +172,7 @@ func TestStreamingHITLApproveAndReject(t *testing.T) {
 			}
 			var deltas []string
 			res, err := agent.AskWithApproval(context.Background(), runner, store, "cp-stream-1",
-				"把 流式写入 写入 notes/stream.md", approver, func(s string) { deltas = append(deltas, s) })
+				"把 流式写入 写入 notes/stream.md", approver, func(s string) { deltas = append(deltas, s) }, nil)
 			if err != nil {
 				t.Fatalf("流式问答失败: %v", err)
 			}
@@ -238,7 +238,7 @@ func TestAskWithMessagesCarriesHistory(t *testing.T) {
 		schema.AssistantMessage("第一轮回答", nil),
 		schema.UserMessage("第二轮问题"),
 	}
-	res, err := agent.AskWithMessages(context.Background(), runner, store, "cp-history-1", history, nil, nil)
+	res, err := agent.AskWithMessages(context.Background(), runner, store, "cp-history-1", history, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("AskWithMessages 失败: %v", err)
 	}
@@ -271,7 +271,7 @@ func TestAskWithMessagesRejectsEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := agent.AskWithMessages(context.Background(), runner, store, "cp-empty", nil, nil, nil); err == nil {
+	if _, err := agent.AskWithMessages(context.Background(), runner, store, "cp-empty", nil, nil, nil, nil); err == nil {
 		t.Error("空消息列表应报错")
 	}
 }

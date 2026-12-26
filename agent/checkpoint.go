@@ -7,6 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strings"
+	"time"
 
 	"github.com/cloudwego/eino/adk"
 
@@ -85,6 +88,81 @@ func (s *FileCheckPointStore) Delete(_ context.Context, id string) error {
 		return err
 	}
 	return nil
+}
+
+// CheckpointInfo 描述一个可续跑的 checkpoint 文件。
+type CheckpointInfo struct {
+	ID      string
+	Path    string
+	ModTime time.Time
+	Size    int64
+}
+
+// List 返回目录下所有 .ckpt 文件(按修改时间从新到旧); 目录不存在返回空列表。
+// 只认合法 ID 的 *.ckpt, 自动忽略 .tmp / 元数据文件。
+func (s *FileCheckPointStore) List() ([]CheckpointInfo, error) {
+	entries, err := os.ReadDir(s.Dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	infos := make([]CheckpointInfo, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasSuffix(name, ".ckpt") {
+			continue
+		}
+		id := strings.TrimSuffix(name, ".ckpt")
+		if !checkpointIDPattern.MatchString(id) {
+			continue
+		}
+		fi, err := e.Info()
+		if err != nil {
+			continue
+		}
+		infos = append(infos, CheckpointInfo{
+			ID:      id,
+			Path:    filepath.Join(s.Dir, name),
+			ModTime: fi.ModTime(),
+			Size:    fi.Size(),
+		})
+	}
+	sort.Slice(infos, func(i, j int) bool {
+		if infos[i].ModTime.Equal(infos[j].ModTime) {
+			return infos[i].ID > infos[j].ID
+		}
+		return infos[i].ModTime.After(infos[j].ModTime)
+	})
+	return infos, nil
+}
+
+// Has 判断指定 ID 的 checkpoint 是否存在(同时校验 ID 合法性)。
+func (s *FileCheckPointStore) Has(id string) (bool, error) {
+	p, err := s.path(id)
+	if err != nil {
+		return false, err
+	}
+	if _, err := os.Stat(p); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// Latest 返回最近修改的 checkpoint ID; 没有可续跑的 checkpoint 时 ok=false。
+func (s *FileCheckPointStore) Latest() (id string, ok bool, err error) {
+	infos, err := s.List()
+	if err != nil || len(infos) == 0 {
+		return "", false, err
+	}
+	return infos[0].ID, true, nil
 }
 
 var (
