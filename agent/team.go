@@ -5,6 +5,7 @@ import (
 
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/adk/prebuilt/deep"
+	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/compose"
 
@@ -34,30 +35,46 @@ const (
 //   - 手写 planner/executor prompt ↔ 这里的 PlannerPrompt / 子 Agent 提示
 //   - 手写 maxDelegations=6 上限 ↔ 这里由 MaxIteration 限制主 Agent 的循环次数
 func NewDeepRunner(ctx context.Context, cfg config.Config) (*adk.Runner, error) {
-	return newDeepRunner(ctx, cfg, false)
+	return newDeepRunner(ctx, cfg, false, NewTokenBudget(cfg.TokenBudget))
 }
 
 // NewStreamingDeepRunner 与 NewDeepRunner 相同, 但打开流式输出(CLI --deep 用)。
 func NewStreamingDeepRunner(ctx context.Context, cfg config.Config) (*adk.Runner, error) {
-	return newDeepRunner(ctx, cfg, true)
+	return newDeepRunner(ctx, cfg, true, NewTokenBudget(cfg.TokenBudget))
 }
 
-func newDeepRunner(ctx context.Context, cfg config.Config, streaming bool) (*adk.Runner, error) {
-	leadModel, err := NewModel(ctx, cfg)
+// NewStreamingDeepRunnerWithBudget 与 NewStreamingDeepRunner 相同, 但使用外部传入的共享预算:
+// planner 与两个子 Agent 的全部模型调用共用同一份额度, CLI 每轮 Reset 并读取用量。
+// budget 为 nil 表示不限。
+func NewStreamingDeepRunnerWithBudget(ctx context.Context, cfg config.Config, budget *TokenBudget) (*adk.Runner, error) {
+	return newDeepRunner(ctx, cfg, true, budget)
+}
+
+func newDeepRunner(ctx context.Context, cfg config.Config, streaming bool, budget *TokenBudget) (*adk.Runner, error) {
+	// 主 Agent 与两个子 Agent 各自一个模型实例, 但共享同一份 token 预算(用量合计):
+	// 任何一个角色的调用把额度用完, 其他角色的下一次模型调用也会被拦截。
+	newModel := func() (model.ToolCallingChatModel, error) {
+		raw, err := NewModel(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		return wrapModelWithBudget(raw, budget), nil
+	}
+	leadModel, err := newModel()
 	if err != nil {
 		return nil, err
 	}
-	researchModel, err := NewModel(ctx, cfg)
+	researchModel, err := newModel()
 	if err != nil {
 		return nil, err
 	}
-	analystModel, err := NewModel(ctx, cfg)
+	analystModel, err := newModel()
 	if err != nil {
 		return nil, err
 	}
 
 	fs := FileTools{Root: cfg.Root}
-	retry := &adk.ModelRetryConfig{MaxRetries: 3}
+	retry := newModelRetryConfig()
 
 	researcher, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
 		Name:          "researcher",

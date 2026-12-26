@@ -70,6 +70,21 @@ func TestParseArgs(t *testing.T) {
 			in:   []string{"--resume", "ask-1", "你好"},
 			want: cliOptions{mode: "single", resume: true, resumeID: "ask-1", args: []string{"你好"}},
 		},
+		{
+			name: "budget 空格写法不影响问题",
+			in:   []string{"--budget", "8000", "你好"},
+			want: cliOptions{mode: "single", budgetRaw: "8000", budgetSet: true, args: []string{"你好"}},
+		},
+		{
+			name: "budget= 写法与 resume",
+			in:   []string{"--resume", "--budget=0"},
+			want: cliOptions{mode: "single", resume: true, budgetRaw: "0", budgetSet: true},
+		},
+		{
+			name: "budget 缺值留空由 main 报错",
+			in:   []string{"--budget"},
+			want: cliOptions{mode: "single", budgetSet: true},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -78,6 +93,35 @@ func TestParseArgs(t *testing.T) {
 				t.Errorf("parseArgs(%v)\n got = %+v\nwant = %+v", tc.in, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestParseBudget(t *testing.T) {
+	for _, tc := range []struct {
+		raw     string
+		want    int
+		wantErr bool
+	}{
+		{"0", 0, false},
+		{"50000", 50000, false},
+		{" 8000 ", 8000, false},
+		{"", 0, true},
+		{"-1", 0, true},
+		{"abc", 0, true},
+		{"1.5", 0, true},
+	} {
+		got, err := parseBudget(tc.raw)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("parseBudget(%q) 应报错, 实际得到 %d", tc.raw, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("parseBudget(%q) 失败: %v", tc.raw, err)
+		} else if got != tc.want {
+			t.Errorf("parseBudget(%q) = %d, 期望 %d", tc.raw, got, tc.want)
+		}
 	}
 }
 

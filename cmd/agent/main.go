@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -41,8 +42,19 @@ type cliOptions struct {
 	noSession  bool   // --no-session: 交互模式也不读写会话文件
 	resume     bool   // --resume: 从 checkpoint 续跑被取消/中断的问答
 	resumeID   string // --resume 后可选指定的 checkpoint ID; 空表示取最近一个
+	budgetRaw  string // --budget 的原始值, 由 parseBudget 校验
+	budgetSet  bool   // 命令行是否显式指定了 --budget
 	showHelp   bool
 	args       []string // 剩余参数拼成问题; 为空表示进入交互模式
+}
+
+// parseBudget 校验 --budget 的值: 非负整数(每轮 token 预算), 0 表示不限。
+func parseBudget(raw string) (int, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("--budget 需要非负整数(每轮 token 预算, 0 表示不限), 实际为 %q", raw)
+	}
+	return n, nil
 }
 
 func main() {
@@ -61,6 +73,16 @@ func main() {
 		fmt.Println("配置错误:", err)
 		return
 	}
+	if opt.budgetSet { // 命令行 --budget 覆盖环境变量 TOKEN_BUDGET / 默认值
+		n, bErr := parseBudget(opt.budgetRaw)
+		if bErr != nil {
+			fmt.Println("参数错误:", bErr)
+			return
+		}
+		cfg.TokenBudget = n
+	}
+	// token 预算: 本进程内每轮问答 Reset 一次; deep 模式下主 Agent 与子 Agent 共享它(合计用量)。
+	budget := agent.NewTokenBudget(cfg.TokenBudget)
 	store := agent.CheckPointStoreFor(cfg)
 
 	// 续跑: 先确定要恢复的 checkpoint 与旁路元数据(原问题/模式/会话), 再按原模式重建 Runner。
@@ -83,7 +105,7 @@ func main() {
 		}
 	}
 
-	runner, err := buildRunner(context.Background(), cfg, store, mode)
+	runner, err := buildRunner(context.Background(), cfg, store, mode, budget)
 	if err != nil {
 		fmt.Println("初始化失败:", err)
 		return
@@ -127,6 +149,7 @@ func main() {
 		lf:            lf,
 		cfg:           cfg,
 		mode:          mode,
+		budget:        budget,
 		input:         startLineReader(os.Stdin),
 		checkpointDir: store.Dir,
 		exitCh:        make(chan struct{}),
@@ -213,6 +236,11 @@ func main() {
 	} else {
 		fmt.Println("远端 trace: 未配置 (设 LANGFUSE_HOST / LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY 可启用 Langfuse)")
 	}
+	if a.budget != nil {
+		fmt.Printf("token 预算: 每轮 %d tokens (模型调用前检查, 用尽即停; --budget 0 关闭, TOKEN_BUDGET 可配置)\n", a.budget.Limit())
+	} else {
+		fmt.Println("token 预算: 不限 (--budget <tokens> 或 TOKEN_BUDGET 可开启每轮上限)")
+	}
 	fmt.Println("输入问题对话; 写文件/发布笔记会暂停等待审批(y 批准, 其他或回车拒绝); " +
 		"/reset 清空会话记忆; /trace 最近 trace; /help 帮助; /quit 退出")
 	fmt.Println("提示: 问答进行中按 Ctrl+C 优雅取消并保留 checkpoint, 之后用 --resume 续跑")
@@ -276,6 +304,8 @@ func printUsage() {
                       交互模式默认用 AGENT_SESSION_ID, 单次问答默认无状态)
   --no-session        禁用会话持久化 (交互模式每次启动都是空历史)
   --resume [id]       续跑被取消/中断的问答 (省略 id 时取最近一个 checkpoint)
+  --budget <tokens>   每轮问答的 token 预算(输入+输出合计), 默认 50000 (TOKEN_BUDGET),
+                      用尽后停止继续调用模型; 0 表示不限
   -h, --help          显示本帮助
 
 交互命令: /reset 清空会话记忆, /trace 最近 trace 文件, /help 帮助, /quit 退出
@@ -290,6 +320,7 @@ type app struct {
 	lf            *obs.Langfuse
 	cfg           config.Config
 	mode          string
+	budget        *agent.TokenBudget // nil 表示不限; 每轮问答 Reset, 结束后读取 Used
 	input         *lineReader
 	sess          *session.Store // nil 表示不持久化
 	history       []session.Message
@@ -304,11 +335,12 @@ type app struct {
 }
 
 // buildRunner 按模式构建流式 Runner: deep 用多 Agent, 其他用带 checkpoint 存储的单 Agent。
-func buildRunner(ctx context.Context, cfg config.Config, store adk.CheckPointStore, mode string) (*adk.Runner, error) {
+// 两种模式都把外部传入的共享 token 预算交给模型层(每次模型调用前检查、调用后累加)。
+func buildRunner(ctx context.Context, cfg config.Config, store adk.CheckPointStore, mode string, budget *agent.TokenBudget) (*adk.Runner, error) {
 	if mode == "deep" {
-		return agent.NewStreamingDeepRunner(ctx, cfg)
+		return agent.NewStreamingDeepRunnerWithBudget(ctx, cfg, budget)
 	}
-	return agent.NewStreamingRunnerWithStore(ctx, cfg, store)
+	return agent.NewStreamingRunnerWithBudget(ctx, cfg, store, budget)
 }
 
 // loadHistory 从会话文件恢复历史到内存。
@@ -489,6 +521,15 @@ func parseArgs(args []string) cliOptions {
 			opt.sessionSet = true
 		case a == "--no-session":
 			opt.noSession = true
+		case a == "--budget":
+			opt.budgetSet = true
+			if i+1 < len(args) {
+				opt.budgetRaw = args[i+1]
+				i++
+			}
+		case strings.HasPrefix(a, "--budget="):
+			opt.budgetSet = true
+			opt.budgetRaw = strings.TrimPrefix(a, "--budget=")
 		case a == "--resume":
 			opt.resume = true
 			// 只有下一个参数不是选项时才当作 checkpoint ID, 例如 --resume --no-session 不吞掉 --no-session
@@ -573,6 +614,7 @@ func (a *app) ask(question string) string {
 	ctrl := agent.NewRunControl()
 	a.setActive(ctrl)
 	defer a.clearActive(ctrl)
+	a.budget.Reset() // 每轮问答独立计预算(上一轮的用量清零)
 
 	msgs := buildMessages(a.history, question)
 	res, runErr := agent.AskWithMessages(traceCtx, a.runner, a.store, cpID, msgs,
@@ -594,6 +636,14 @@ func (a *app) ask(question string) string {
 			fmt.Print("助手> ")
 		}
 		fmt.Printf("\n[取消] 本轮已中断, checkpoint 已保留; 续跑: go run ./cmd/agent --resume %s\n", cpID)
+	case errors.Is(runErr, agent.ErrBudgetExceeded):
+		if !printed {
+			fmt.Print("助手> ")
+		}
+		// 原始 runErr 带 ADK 的 NodeRunError 多行节点路径, 这里只打印预算相关的关键信息
+		fmt.Printf("\n[预算] token 预算已用尽, 本轮提前终止 (已用 %d / 预算 %d tokens, 已停止继续调用模型)\n",
+			a.budget.Used(), a.budget.Limit())
+		fmt.Println("       可调大预算后重试: --budget <tokens> (或环境变量 TOKEN_BUDGET; 0 表示不限)")
 	case runErr != nil:
 		if !printed {
 			fmt.Print("助手> ")
@@ -682,6 +732,7 @@ func (a *app) resume(cpID string, meta *pendingMeta) {
 	ctrl := agent.NewRunControl()
 	a.setActive(ctrl)
 	defer a.clearActive(ctrl)
+	a.budget.Reset() // 续跑重新计预算(取消前的用量已随进程结束; 可用 --budget 调整)
 
 	res, runErr := agent.ResumeWithApproval(traceCtx, a.runner, a.store, cpID,
 		a.newApprover(ctrl), onMessage, ctrl, adk.WithCallbacks(handlers...))
@@ -701,6 +752,13 @@ func (a *app) resume(cpID string, meta *pendingMeta) {
 			fmt.Print("助手> ")
 		}
 		fmt.Printf("\n[取消] 续跑再次中断, checkpoint 仍保留; 再次续跑: go run ./cmd/agent --resume %s\n", cpID)
+	case errors.Is(runErr, agent.ErrBudgetExceeded):
+		if !printed {
+			fmt.Print("助手> ")
+		}
+		fmt.Printf("\n[预算] 续跑时 token 预算已用尽, 提前终止 (已用 %d / 预算 %d tokens)\n",
+			a.budget.Used(), a.budget.Limit())
+		fmt.Println("       可调大预算再次续跑: --resume <id> --budget <tokens> (0 表示不限)")
 	case runErr != nil:
 		if !printed {
 			fmt.Print("助手> ")
@@ -742,6 +800,16 @@ func (a *app) finishTrace(rec *obs.Recorder, traceCtx context.Context, id, answe
 	s := rec.Summary()
 	fmt.Printf("\n[trace] 模型调用 %d, 工具调用 %d, token %d, 耗时 %dms (%s/trace-%s.jsonl)\n",
 		s.ModelCalls, s.ToolCalls, s.TotalTokens, s.DurationMs, traceDir, id)
+	if b := a.budget; b != nil {
+		switch {
+		case canceled:
+			fmt.Printf("[预算] 本轮取消前已用 %d / %d tokens (续跑会重新计数)\n", b.Used(), b.Limit())
+		case b.OverBudget():
+			fmt.Printf("[预算] 已超出预算: 已用 %d / %d tokens (超出 %d)\n", b.Used(), b.Limit(), b.Used()-b.Limit())
+		default:
+			fmt.Printf("[预算] 已用 %d / %d tokens (剩余 %d)\n", b.Used(), b.Limit(), b.Remaining())
+		}
+	}
 	if a.lf.Enabled() {
 		if canceled {
 			// 被取消的流式回调会一直挂在后台收尾, Flush 会等它收完才返回;

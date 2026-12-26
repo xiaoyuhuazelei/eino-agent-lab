@@ -18,6 +18,7 @@ go run ./cmd/agent --session demo "我的代号是什么?"           # 重启进
 go run ./cmd/agent --no-session                         # 交互模式但不读写会话文件
 go run ./cmd/agent --resume                             # 续跑最近一个被 Ctrl+C 取消/中断的问答
 go run ./cmd/agent --resume ask-20261226-144043.511     # 指定 checkpoint ID 续跑
+go run ./cmd/agent --budget 5000 "问题"                 # 本轮 token 预算 5000 (默认 50000; 0 不限)
 go run ./cmd/eval                                       # 跑 26 条单 Agent 真实评测用例
 go run ./cmd/eval --json                                # 评测 + JSON 报告
 go run ./cmd/eval --only calc-single,time-now           # 只跑指定 ID 的用例, 调试单条用
@@ -33,6 +34,8 @@ go test ./...                                           # 离线单测(假模型
 > 会话可选：交互模式默认把每轮 user/assistant 追加到 `sessions/<AGENT_SESSION_ID>.jsonl`（`AGENT_SESSION_ID` 默认 `eino-agent-lab`，`sessions/` 已 gitignore）；`--session <id>` 可指定会话并作用于单次问答；不带 `--session` 的单次问答保持无状态。
 >
 > 问答进行中按 `Ctrl+C` 会**优雅取消当前这一轮**并保留 checkpoint（审批等待中按也行），终端会打印 `--resume <id>`；空闲时按 `Ctrl+C` 正常退出。`--resume` 自动恢复原问题、原模式（single/deep）与原会话，成功后把这一轮问答写回原会话并清理现场。
+>
+> token 预算：每轮问答默认上限 **50000 tokens**（`TOKEN_BUDGET` 可改，`--budget <tokens>` 临时覆盖，`0` 表示不限）。模型调用前检查额度、调用后按 usage 累加，用尽后停止继续调用模型并在 `[trace]` 后打印 `[预算] 已用 X / Y tokens`。
 
 ## 真实输出
 
@@ -233,6 +236,72 @@ go test ./...                                           # 离线单测(假模型
 - **取消后的 trace 不阻塞**：被取消的流式请求在回调层会留下**永远收不到 EOF 的流副本**（ADK 取消只是停止等待，不中止底层 HTTP 请求），`obs.Recorder` 的 `Summary/Close` 改成最多等 `1s`，等不到就按已完成 span 统计并忽略迟到 span；被取消轮次跳过 `lf.Flush`（打印 `本轮已取消, 不等待远端上报`），本进程出现过取消后 `Shutdown` 直接跳过、后续轮次 `Flush` 上限缩到 `2s`。否则取消一下要卡十几秒才能回到提示符。
 - **取消不丢现场**：Runner 在收到 `CancelError` 且带中断信号、设置了 `WithCheckPointID` 时自动保存 checkpoint；`ResumeWithApproval` 先 `runner.Resume(cpID)`（隐式恢复让未决审批重新挂起）再走审批循环，业务中断不会丢。
 
+## token 预算：每轮上限与超限停机
+
+`agent/budget.go` 给模型套了一层**预算装饰器**，防止 Agent 在工具回环里失控烧 token（历史上 DeepAgent 曾因反复搜索目录一路跑到 `max iterations`）。
+
+| 规则 | 行为 |
+|---|---|
+| 默认上限 | 每轮问答（一次 `ask` 或一次 `--resume`）默认 **50000 tokens**（`config.DefaultTokenBudget`），`TOKEN_BUDGET` 修改，`--budget <tokens>` / `--budget=<tokens>` 仅本次进程覆盖，`0` 表示不限 |
+| 计数范围 | **每轮独立**：交互模式每问 `Reset()` 一次；`--deep` 下 planner / researcher / analyst 三个模型实例**共享同一份预算**（合计用量） |
+| 调用前检查 | 已用 >= 上限时直接返回 `ErrBudgetExceeded`，**不发 HTTP 请求**；错误穿过 ADK 的 `NodeRunError` 后用 `errors.Is` 仍可识别 |
+| 调用后记账 | 按响应的 `usage.total_tokens` 累加（没填 total 时用 prompt + completion）；流式在收到带 usage 的末尾帧时记账，重复出现同一值只计一次 |
+| 最后一轮刚好过线 | 若这次调用已经把**完整回答**给出（无后续工具回环），回答照常返回并写回会话，只在末尾提示 `[预算] 已超出预算`；若模型还要继续调用（工具回环/下一轮思考），下一次调用会被拦截 |
+| 用尽被拦时 | 打印 `[预算] token 预算已用尽, 本轮提前终止 (...已停止继续调用模型)` 与调大预算的提示；不写半截会话；`--resume` 时被拦则**保留 checkpoint 与 meta**，可用 `--budget` 调大后再次续跑 |
+| 每轮结束提示 | `[预算] 已用 X / Y tokens (剩余 Z)`；超线为 `[预算] 已超出预算: 已用 X / Y tokens (超出 N)`；取消为 `[预算] 本轮取消前已用 X / Y tokens (续跑会重新计数)` |
+| 不重试 | `ErrBudgetExceeded` 在 `ModelRetryConfig.IsRetryAble` 里被排除，不会白发 3 次指数退避重试 |
+| 参数校验 | `--budget abc` / `--budget -1` → `参数错误: --budget 需要非负整数...`；`TOKEN_BUDGET=abc` → `配置错误` |
+
+真实模型实测（`--no-session` 单次问答，OpenCode Go `deepseek-v4.1-flash`）：
+
+```text
+# 正常单次问答：默认 50000，末尾打印本轮用量
+助手> 15
+[trace] 模型调用 1, 工具调用 0, token 809, 耗时 8454ms (traces/trace-20261226-153055.119.jsonl)
+[预算] 已用 809 / 50000 tokens (剩余 49191)
+
+# --budget 1：第一次调用就超线，工具执行后第二次模型调用被拦截（未再发 HTTP 请求）
+助手>
+[预算] token 预算已用尽, 本轮提前终止 (已用 878 / 预算 1 tokens, 已停止继续调用模型)
+       可调大预算后重试: --budget <tokens> (或环境变量 TOKEN_BUDGET; 0 表示不限)
+[trace] 模型调用 1, 工具调用 1, token 878, 耗时 5587ms (traces/trace-20261226-153340.470.jsonl)
+[预算] 已超出预算: 已用 878 / 1 tokens (超出 877)
+
+# --budget 900：第一次 878 < 900 放行 → 调 calculator → 第二次把完整回答给出(累计 1778 超线) → 保留答案
+助手> 123 × 456 = 56088
+[trace] 模型调用 2, 工具调用 1, token 1778, 耗时 10262ms (traces/trace-20261226-153731.300.jsonl)
+[预算] 已超出预算: 已用 1778 / 900 tokens (超出 878)
+
+# --deep --budget 1000：planner 首轮 4080 tokens 已超线，下一次调用被拦截
+[预算] token 预算已用尽, 本轮提前终止 (已用 4080 / 预算 1000 tokens, 已停止继续调用模型)
+[trace] 模型调用 1, 工具调用 1, token 4080, 耗时 7122ms
+
+# --deep --budget 20000：planner + analyst 合计用量 = trace 总量
+助手> 56088
+[trace] 模型调用 4, 工具调用 2, token 9158, 耗时 30958ms (traces/trace-20261226-153503.597.jsonl)
+[预算] 已用 9158 / 20000 tokens (剩余 10842)
+
+# 交互模式：每轮 Reset，不会累计上一轮
+token 预算: 每轮 2500 tokens (模型调用前检查, 用尽即停; --budget 0 关闭, TOKEN_BUDGET 可配置)
+[预算] 已用 805 / 2500 tokens (剩余 1695)     # 第一问
+[预算] 已用 819 / 2500 tokens (剩余 1681)     # 第二问，重新从 0 计
+
+# --resume 时同样受预算约束：小预算续跑被拦但现场保留，调大预算后再续跑成功
+[预算] 续跑时 token 预算已用尽, 提前终止 (已用 878 / 预算 100 tokens)
+       可调大预算再次续跑: --resume <id> --budget <tokens> (0 表示不限)
+# checkpoint 与 .meta.json 仍在；随后 --resume <id> 成功: 助手> 123 × 456 = 56088 / [会话] 已保存 2 条
+```
+
+> 预算只统计**成功返回**的模型调用：失败或中途被取消的调用，provider 可能也计了费，但响应里没有 usage，这里按 0 计。用量参考：单 Agent 简单问答约 800 tokens，带工具 1.7k~2k；读长文件/多工具 5k~8k；DeepAgents 委派 9k~36k（评测集最大值 35,945）。所以默认 50000 对复杂委派留有约 1.4 倍余量，想彻底关闭用 `--budget 0`。
+
+实现要点：
+
+- **`agent.TokenBudget`**：`NewTokenBudget(limit)`（`limit <= 0` 返回 `nil` 表示不限，所有方法对 `nil` 安全）；`Limit / Used / Remaining / Exhausted / OverBudget / Add / Reset` 内部 `sync.Mutex`（DeepAgent 多 Agent 共享）；`check()` 在调用前拦截。
+- **`budgetModel` 装饰器**：包装 `model.ToolCallingChatModel`，`Generate` / `Stream` 前 `check()`、成功后 `Add`；`WithTools` 派生出的新包装继续共享同一个 `TokenBudget`；`Stream` 用 `schema.StreamReaderWithConvert` 原样透传每一帧，只在看到更大的累计 usage 时把差值记入预算（去重末帧重复值）。
+- **透传回调开关**：`budgetModel` 实现 `IsCallbacksEnabled()` 与 `GetType()` 委托给底层模型，避免 ADK 把包装类型当成「没开回调」再套一层自动回调（否则每次模型调用会多记一条 `ChatModel` span，`[trace] 模型调用` 翻倍，Langfuse 也多一层重复记录）。
+- **Runner 入口**：原有 `NewRunner / NewRunnerWithStore / NewStreamingRunner / NewStreamingRunnerWithStore / NewDeepRunner / NewStreamingDeepRunner` 按 `cfg.TokenBudget` 自建预算（评测也受默认上限保护）；CLI 用 `NewStreamingRunnerWithBudget` / `NewStreamingDeepRunnerWithBudget` 注入外部共享预算，每轮 `Reset()` 后读取 `Used()` / `OverBudget()` 打印。
+- **重试配置统一**：`newModelRetryConfig()` = `MaxRetries: 3` + `IsRetryAble: 排除 ErrBudgetExceeded`，`agent.go` 与 `team.go` 共用。
+
 ## 可观测：本地 JSONL + Langfuse 双路 trace
 
 每次提问、每条评测用例都同时挂两个 `callbacks.Handler`，互不影响：
@@ -335,18 +404,20 @@ CLI 打印工具/参数/原因, 读一行 y/N -> agent.Approver 返回 true/fals
 
 ```text
 AgentEino/
-├── config/       # 配置加载(.env)、BaseURL 归一化、端点识别
+├── config/       # 配置加载(.env)、BaseURL 归一化、端点识别、TOKEN_BUDGET 预算默认值
 ├── agent/        # Eino ChatModelAgent + 工具 + 工具错误恢复 + HITL 审批 + 流式多轮 + 取消续跑
 │   ├── agent.go        # 单 Agent runner (计算/时间/读文件 + 写/发布; NewRunner / NewStreamingRunner)
 │   ├── write_tools.go  # write_file / publish_note 两个副作用工具
 │   ├── hitl.go         # RequireApproval 中间件 + AskWithApproval / AskWithMessages / ResumeWithApproval 审批恢复与流式消费
 │   ├── cancel.go       # RunControl 取消句柄 (Done/Canceled/Cancel) + ErrCanceled 统一错误语义
+│   ├── budget.go       # TokenBudget 运行期 token 预算 + budgetModel 装饰器(调用前检查/调用后记账) + 重试排除预算错误
 │   ├── checkpoint.go   # FileCheckPointStore: checkpoint 落盘 traces/checkpoints + List/Has/Latest
 │   ├── team.go         # DeepAgents 多 Agent: planner + researcher + analyst (NewStreamingDeepRunner)
 │   ├── agent_test.go / write_tools_test.go / hitl_test.go / checkpoint_test.go
 │   ├── team_test.go    # 假模型验证 task 委派闭环
 │   ├── stream_test.go  # 假 SSE 模型: 流式增量 + 流式下 HITL 批准/拒绝 + 多消息历史
-│   └── cancel_test.go  # 假慢模型/假 SSE: 取消保留 checkpoint -> ResumeWithApproval 续跑; 审批等待中取消不计数
+│   ├── cancel_test.go  # 假慢模型/假 SSE: 取消保留 checkpoint -> ResumeWithApproval 续跑; 审批等待中取消不计数
+│   └── budget_test.go  # 预算单测: nil 安全/用量与重置/Generate+Stream 记账与拦截/工具循环被预算打断/流式超限
 ├── session/      # 多轮会话持久化: JSONL 追加写、ID 白名单、容错读取、按预算裁剪历史
 │   ├── session.go      # Store(NewStore/Load/Append/Clear) + History(msgs, maxMessages, maxChars)
 │   └── session_test.go
@@ -355,8 +426,8 @@ AgentEino/
 ├── eval/         # 断言式评测集: contains / contains_any / not_contains / tool_used / tool_not_used / no_tool / no_secret / max_tokens / max_duration_ms
 │   ├── eval.go / cases.go / eval_test.go / cases_test.go
 ├── cmd/
-│   ├── agent/    # 流式交互 & 单次入口; 会话恢复与保存、Ctrl+C 取消、--resume 续跑、审批
-│   │   ├── main.go / main_test.go       # 参数解析 / 信号处理 / lineReader / 审批 / ask & resume & finishTrace
+│   ├── agent/    # 流式交互 & 单次入口; 会话恢复与保存、Ctrl+C 取消、--resume 续跑、审批、token 预算
+│   │   ├── main.go / main_test.go       # 参数解析(--budget 等) / 信号处理 / lineReader / 审批 / ask & resume & finishTrace(预算提示)
 │   │   └── resume.go / resume_test.go   # .meta.json 旁路元数据 + resolveResumeID + checkpointExists
 │   └── eval/     # 评测运行器, 失败时退出码 1 (可接 CI)
 ├── traces/       # 运行期生成(trace JSONL + checkpoints/*.ckpt + *.meta.json), 已 gitignore
@@ -379,6 +450,7 @@ AgentEino/
 | 多 Agent 协作 | `prebuilt/deep.New`：内置 `write_todos` + `task` 委派工具，`SubAgents` 声明子 Agent | 自写 `Team` + `DelegateTool`，手写主角/执行者提示词 |
 | 人工审批 HITL | `tool.StatefulInterrupt` + `Runner.ResumeWithParams` + `CheckPointStore`，封装成 `RequireApproval` 中间件 | `agentcore` 暂无审批环节（仅在设计里） |
 | 取消与续跑 | `adk.WithCancel()`（`AgentCancelFunc`）+ `*adk.CancelError` + `Runner.Resume` / `ResumeWithParams` + `CheckPointStore`；`CancelImmediate` / `WithRecursive` 级联 DeepAgent 子 Agent | 自写 context 取消与状态快照（未做续跑） |
+| token 预算 | 自定义 `model.ToolCallingChatModel` 装饰器（`Generate` / `Stream` 前检查、后按 usage 累加，`WithTools` 共享同一预算），重试用 `IsRetryAble` 排除预算错误 | 自写调用次数/估算 token 上限与中断（未做按真实 usage 累计） |
 | 评测 | 自建 `eval` 包（断言 + 报告） | 只有接口级单测 |
 
 ## 踩坑记录（真实遇到）
@@ -407,6 +479,8 @@ AgentEino/
 22. **审批等待中取消不能被算成「拒绝」**：Approver 因取消提前返回 `false`，如果不检查 `ctrl.Canceled()`，`runApprovalLoop` 会把它记成一次拒绝并 `ResumeWithParams(reject)`，把活的现场变成「用户拒绝」；必须先在 Approver 返回后判断取消，直接返回 `ErrCanceled`，不计 `Interrupts/Approved/Rejected`。同理，执行返回后要立刻 `clearActive`，否则 trace 收尾阶段按 Ctrl+C 仍被当成取消已完成问答，看起来像「按了没反应」。
 23. **`--resume` 还缺原问题/模式/会话，需要旁路元数据**：checkpoint 里只有执行状态（消息、中断层级等），没有「用户原话」「是 single 还是 deep」「该写回哪个会话」。`cmd/agent/resume.go` 在每个 `ask-*` 旁写 `<cpID>.meta.json`（`question / mode / session_id / created_at`，`0600` 原子写），续跑成功后删除；成功/失败且没留下 checkpoint 时清理孤立元数据。注意 Windows 上 Go 的权限位显示为 `0666`，权限断言只在非 Windows 跑。
 24. **真实模型验证用 `CTRL_BREAK_EVENT` 更干净**：Windows 下 Python 用 `CREATE_NEW_PROCESS_GROUP` 启动子进程后 `os.kill(pid, signal.CTRL_BREAK_EVENT)`，Go 的 `os/signal.Notify(..., os.Interrupt)` 能收到且不会波及测试脚本自己；`CTRL_C_EVENT` 会发给同控制台所有进程。另外 CLI 的流式提示 `允许执行? [y/N] ` 末尾没有换行，按行读管道时要等后面的换行才能看到整行，脚本里用上一行（`请求执行`）判断更稳。
+25. **给模型套一层装饰器后 `[trace] 模型调用` 翻倍、Langfuse 多一层重复 span**：ADK 用 `components.IsCallbacksEnabled(model)` 判断模型是否自己上报回调；包装类型没实现 `Checker` 时框架会再套一层 `callbackInjectionModelWrapper`、额外记一条 `ChatModel` span（实测单次模型调用变成 `模型调用 2`，包 `budgetModel` 前后 trace 对比一目了然）。修法：`budgetModel` 实现 `IsCallbacksEnabled()` 委托 `components.IsCallbacksEnabled(inner)`，并透传 `GetType()` 让回调仍识别为 `OpenAI`；改后 `模型调用 1` 与 Langfuse 记录恢复原样。
+26. **预算要「调用前拦截」而不是「超线就判失败」**：流式响应的 usage 往往只在最后一帧才到，此时回答已经完整生成；若总数过线就报错会把完整答案丢掉。所以规则是：调用前 `used >= limit` 直接拦（不发 HTTP），调用后只记账；最后一轮超线但回答已完整就保留答案并提示 `[预算] 已超出预算`，模型若还要再来一轮（工具回环）才会被拦。另外 ADK 的 `ModelRetryConfig` 默认对**任何非 nil error** 都重试（`IsRetryAble` 为 nil → `defaultIsRetryAble` 恒 true），必须显式排除 `ErrBudgetExceeded` 否则要白等三次指数退避；流式 usage 可能在多帧重复出现同一个值，要按「只累加比之前更大的差值」去重，避免一次调用被记两三倍。
 
 ## 下一步
 
@@ -416,6 +490,7 @@ AgentEino/
 - [x] 评测集扩充到 20+ 用例（26 条单 Agent + 7 条 DeepAgents，新增 `contains_any` / `tool_not_used` / `no_tool` / `no_secret` 断言与 `--only` 单条调试）
 - [x] 多轮会话 + 流式输出（`session` 包 JSONL 持久化、`--session` / `--no-session` / `/reset`、`EnableStreaming`、流式下 HITL 与 trace 正常）
 - [x] Ctrl+C 优雅取消 + `--resume` 续跑（ADK `WithCancel` 取消句柄、审批等待可唤醒且不误计拒绝、checkpoint + `.meta.json` 旁路元数据、按原模式/原问题/原会话续跑并写回；单 Agent / DeepAgent / 交互模式真实模型验证通过）
+- [x] 运行期 token 预算（`TokenBudget` + `budgetModel` 装饰器，模型调用前检查、调用后按 usage 累加，每轮独立 / DeepAgent 多 Agent 共享，默认 50000、`TOKEN_BUDGET` 与 `--budget` 可调，超限停止继续调用模型并打印用量）
 - [ ] 接 GitHub Actions 定时真实模型回归（需要仓库配 `DEEPSEEK_API_KEY` 与 Langfuse Secrets）
 - [ ] 尝试把评测报告转成 HTML 看板
 

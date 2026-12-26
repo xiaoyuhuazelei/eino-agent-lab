@@ -67,3 +67,41 @@ func TestLoadLangfuseDefaultsHost(t *testing.T) {
 		t.Errorf("未填 host 时应默认 Cloud, 实际 %q", cfg.LangfuseHost)
 	}
 }
+
+func TestLoadTokenBudget(t *testing.T) {
+	t.Setenv("DEEPSEEK_API_KEY", "test-key")
+
+	t.Setenv("TOKEN_BUDGET", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TokenBudget != DefaultTokenBudget {
+		t.Errorf("未设置 TOKEN_BUDGET 时应默认 %d, 实际 %d", DefaultTokenBudget, cfg.TokenBudget)
+	}
+
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{"12000", 12000},
+		{"0", 0},
+		{" 8000 ", 8000},
+	} {
+		t.Setenv("TOKEN_BUDGET", tc.raw)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("TOKEN_BUDGET=%q 应合法: %v", tc.raw, err)
+		}
+		if cfg.TokenBudget != tc.want {
+			t.Errorf("TOKEN_BUDGET=%q 应解析为 %d, 实际 %d", tc.raw, tc.want, cfg.TokenBudget)
+		}
+	}
+
+	for _, raw := range []string{"-1", "abc", "1.5"} {
+		t.Setenv("TOKEN_BUDGET", raw)
+		if _, err := Load(); err == nil {
+			t.Errorf("TOKEN_BUDGET=%q 应报错", raw)
+		}
+	}
+}

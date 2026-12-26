@@ -14,6 +14,7 @@ import (
 
 	"github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/adk"
+	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
 	"github.com/cloudwego/eino/compose"
@@ -76,19 +77,31 @@ func NewStreamingRunner(ctx context.Context, cfg config.Config) (*adk.Runner, er
 
 // NewRunnerWithStore 与 NewRunner 相同, 但允许调用方传入共享的 CheckPointStore
 // (CLI 要在审批流程正常结束后清理对应 checkpoint 文件)。
+// token 预算按 cfg.TokenBudget 每轮独立计; 需要跨轮共用/读取用量时用 WithBudget 版本。
 func NewRunnerWithStore(ctx context.Context, cfg config.Config, store adk.CheckPointStore) (*adk.Runner, error) {
-	return newRunner(ctx, cfg, store, false)
+	return newRunner(ctx, cfg, store, false, NewTokenBudget(cfg.TokenBudget))
 }
 
 // NewStreamingRunnerWithStore 是 NewStreamingRunner 的可注入 checkpoint store 版本。
 func NewStreamingRunnerWithStore(ctx context.Context, cfg config.Config, store adk.CheckPointStore) (*adk.Runner, error) {
-	return newRunner(ctx, cfg, store, true)
+	return newRunner(ctx, cfg, store, true, NewTokenBudget(cfg.TokenBudget))
 }
 
-func newRunner(ctx context.Context, cfg config.Config, store adk.CheckPointStore, streaming bool) (*adk.Runner, error) {
+// NewStreamingRunnerWithBudget 与 NewStreamingRunnerWithStore 相同, 但使用外部传入的共享预算:
+// CLI 每轮问答前 Reset、结束后读取 Used 打印用量。budget 为 nil 表示不限。
+func NewStreamingRunnerWithBudget(ctx context.Context, cfg config.Config, store adk.CheckPointStore, budget *TokenBudget) (*adk.Runner, error) {
+	return newRunner(ctx, cfg, store, true, budget)
+}
+
+func newRunner(ctx context.Context, cfg config.Config, store adk.CheckPointStore, streaming bool, budget *TokenBudget) (*adk.Runner, error) {
 	chatModel, err := NewModel(ctx, cfg)
 	if err != nil {
 		return nil, err
+	}
+	// 用预算装饰模型: 每次模型调用前检查额度、调用后按 usage 累加(流式在末帧记)。
+	var m model.ToolCallingChatModel = chatModel
+	if budget != nil {
+		m = wrapModelWithBudget(m, budget)
 	}
 	fs := FileTools{Root: cfg.Root}
 	a, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
@@ -97,7 +110,7 @@ func newRunner(ctx context.Context, cfg config.Config, store adk.CheckPointStore
 		Instruction: "你是一个简洁的编程助手。需要查项目文件、精确计算或查时间时调用工具; 拿到结果后再用中文回答。" +
 			"写文件用 write_file, 发布笔记用 publish_note: 这两个工具有副作用, 执行前会暂停等待用户审批;" +
 			"如果审批被拒绝, 如实说明没有执行, 不要反复重试同一操作。回答简短准确, 引用代码时指出文件名和行号。",
-		Model:         chatModel,
+		Model:         m,
 		MaxIterations: 8,
 		ToolsConfig: adk.ToolsConfig{
 			ToolsNodeConfig: compose.ToolsNodeConfig{
@@ -118,10 +131,8 @@ func newRunner(ctx context.Context, cfg config.Config, store adk.CheckPointStore
 				},
 			},
 		},
-		// 框架内置指数退避 + 抖动重试, 与手写 agentcore 的自定义重试形成对照。
-		ModelRetryConfig: &adk.ModelRetryConfig{
-			MaxRetries: 3,
-		},
+		// 框架内置指数退避 + 抖动重试(预算用尽不重试), 与手写 agentcore 的自定义重试形成对照。
+		ModelRetryConfig: newModelRetryConfig(),
 	})
 	if err != nil {
 		return nil, err

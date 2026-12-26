@@ -4,9 +4,16 @@ package config
 import (
 	"bufio"
 	"errors"
+	"fmt"
 	"os"
+	"strconv"
 	"strings"
 )
+
+// DefaultTokenBudget 是每轮问答默认的 token 预算上限(输入+输出合计)。
+// 实测单轮问答约 2~3 千, 复杂 deep 协作约 1~2 万; 5 万留足余量, 又能拦住失控的循环调用。
+// 设为 0 表示不限, 可用环境变量 TOKEN_BUDGET 或命令行 --budget 覆盖。
+const DefaultTokenBudget = 50000
 
 // Config 是运行 Eino Agent 所需的全部配置。
 type Config struct {
@@ -15,6 +22,9 @@ type Config struct {
 	Model     string
 	SessionID string
 	Root      string // 文件工具的工作根目录
+
+	// TokenBudget 是每轮问答的 token 预算上限(0 表示不限), 来自 TOKEN_BUDGET 或 --budget。
+	TokenBudget int
 
 	// Langfuse 远端 trace(可选): 三项都配齐才启用, 否则只写本地 JSONL。
 	LangfuseHost      string
@@ -38,6 +48,15 @@ func Load() (Config, error) {
 		LangfuseHost:      strings.TrimSpace(os.Getenv("LANGFUSE_HOST")),
 		LangfusePublicKey: strings.TrimSpace(os.Getenv("LANGFUSE_PUBLIC_KEY")),
 		LangfuseSecretKey: strings.TrimSpace(os.Getenv("LANGFUSE_SECRET_KEY")),
+		TokenBudget:       DefaultTokenBudget,
+	}
+	// TOKEN_BUDGET: 每轮问答的 token 预算, 非负整数, 0 表示不限。
+	if raw := strings.TrimSpace(os.Getenv("TOKEN_BUDGET")); raw != "" {
+		n, convErr := strconv.Atoi(raw)
+		if convErr != nil || n < 0 {
+			return cfg, fmt.Errorf("TOKEN_BUDGET 需为非负整数(每轮 token 预算, 0 表示不限), 当前为 %q", raw)
+		}
+		cfg.TokenBudget = n
 	}
 	if cfg.APIKey == "" {
 		return cfg, errors.New("未找到 DEEPSEEK_API_KEY: 设置环境变量或在 .env 中填写")
