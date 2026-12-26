@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/cloudwego/eino/adk"
+	"github.com/cloudwego/eino/callbacks"
 	"github.com/cloudwego/eino/schema"
 
 	"einoagent/obs"
@@ -104,8 +105,25 @@ func hasTool(names []string, want string) bool {
 	return false
 }
 
+// RunOption 是 Run 的可选配置(如挂远端 trace 上报)。
+type RunOption func(*runOptions)
+
+type runOptions struct {
+	lf *obs.Langfuse
+}
+
+// WithLangfuse 让每条用例在本地 JSONL trace 之外, 再向 Langfuse 上报一条可视化 trace。
+// 传 nil 或未配置的 Langfuse 时等同于不启用。
+func WithLangfuse(lf *obs.Langfuse) RunOption {
+	return func(o *runOptions) { o.lf = lf }
+}
+
 // Run 用 Runner 逐条执行评测用例, 同时为每条用例落一份 trace。
-func Run(ctx context.Context, runner *adk.Runner, cases []Case, traceDir string) (*Report, error) {
+func Run(ctx context.Context, runner *adk.Runner, cases []Case, traceDir string, opts ...RunOption) (*Report, error) {
+	var ro runOptions
+	for _, opt := range opts {
+		opt(&ro)
+	}
 	runID := time.Now().Format("20060102-150405")
 	report := &Report{RunID: runID, Total: len(cases)}
 
@@ -115,8 +133,14 @@ func Run(ctx context.Context, runner *adk.Runner, cases []Case, traceDir string)
 			return nil, err
 		}
 		caseCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		traceCtx := ro.lf.StartTrace(caseCtx, "eval."+c.ID, runID+"-"+c.ID, "eval", "case:"+c.ID)
 		caseStart := time.Now()
-		answer, runErr := collect(caseCtx, runner, c.Question, rec)
+		handlers := []callbacks.Handler{rec.Handler()}
+		if h := ro.lf.Handler(); h != nil {
+			handlers = append(handlers, h)
+		}
+		answer, runErr := collect(traceCtx, runner, c.Question, handlers...)
+		ro.lf.EndTrace(traceCtx, answer)
 		cancel()
 		summary := rec.Summary()
 		_ = rec.Close()
@@ -147,11 +171,17 @@ func Run(ctx context.Context, runner *adk.Runner, cases []Case, traceDir string)
 	if report.Total > 0 {
 		report.PassRate = float64(report.Passed) / float64(report.Total)
 	}
+	// 评测是短命进程: 结束前把 Langfuse 缓冲刷出去, 避免丢 trace
+	if ro.lf.Enabled() {
+		fctx, fcancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = ro.lf.Flush(fctx)
+		fcancel()
+	}
 	return report, nil
 }
 
-func collect(ctx context.Context, runner *adk.Runner, question string, rec *obs.Recorder) (string, error) {
-	iter := runner.Query(ctx, question, adk.WithCallbacks(rec.Handler()))
+func collect(ctx context.Context, runner *adk.Runner, question string, handlers ...callbacks.Handler) (string, error) {
+	iter := runner.Query(ctx, question, adk.WithCallbacks(handlers...))
 	var answer string
 	for {
 		ev, ok := iter.Next()

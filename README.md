@@ -20,6 +20,8 @@ go run ./cmd/eval --deep                                # 跑 3 条 DeepAgents �
 go test ./...                                           # 离线单测(假模型, 不消耗额度)
 ```
 
+> 需要 Go 1.23+（Langfuse v2 回调的最低要求）。Langfuse 可选：在 `.env` 填 `LANGFUSE_HOST` / `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` 后，`cmd/agent` 与 `cmd/eval` 会同时把 trace 上报 Langfuse；不填则只写本地 `traces/*.jsonl`。
+
 ## 真实输出
 
 ```text
@@ -57,6 +59,49 @@ go test ./...                                           # 离线单测(假模型
 [trace] 模型调用 8, 工具调用 8, token 17495, 耗时 83329ms
 ```
 
+## 可观测：本地 JSONL + Langfuse 双路 trace
+
+每次提问、每条评测用例都同时挂两个 `callbacks.Handler`，互不影响：
+
+```go
+handlers := []callbacks.Handler{rec.Handler()} // 本地 JSONL + Summary(评测断言的事实来源)
+if h := lf.Handler(); h != nil {
+    handlers = append(handlers, h)             // 官方 Langfuse v2 回调 -> OTLP/HTTP
+}
+runner.Query(traceCtx, question, adk.WithCallbacks(handlers...))
+```
+
+| 路 | 组件 | 作用 |
+|---|---|---|
+| 本地 JSONL | `obs.Recorder`（自写） | `traces/trace-*.jsonl`；`Summary()` 供 `eval.Check` 断言 `tool_used` / `max_tokens` / `max_duration_ms` |
+| Langfuse | `github.com/cloudwego/eino-ext/callbacks/langfuse/v2` | 把 Eino 回调转成 OTel span，经 OTLP/HTTP（Basic Auth）发到 `<LANGFUSE_HOST>/api/public/otel/v1/traces`；在 Langfuse 里看 Agent → 子 Agent/工具/模型 generation 的层级、token 与耗时 |
+
+配置（`.env`，三项都填才启用；缺省静默降级，只写本地 JSONL）：
+
+```bash
+LANGFUSE_HOST=https://cloud.langfuse.com          # 只填两个 key 时默认 Cloud(EU)
+LANGFUSE_PUBLIC_KEY=pk-lf-...
+LANGFUSE_SECRET_KEY=sk-lf-...
+```
+
+实测（把 `LANGFUSE_HOST` 指向本地假 OTLP 收集器，验证 CLI 整条链路：`config.Load → StartTrace → 双 handler → EndTrace → Flush → Shutdown`）：
+
+```text
+助手> 2
+[trace] 模型调用 1, 工具调用 0, token 538, 耗时 5668ms (traces/trace-20261226-110836.905.jsonl)
+[langfuse] 已上报 → http://127.0.0.1:18999
+```
+
+收集器侧收到 `POST /api/public/otel/v1/traces` 与 `Authorization: Basic cGstbGYt...`（即 `pk:sk`）。`go test ./obs` 的 `TestLangfuseExportsRealEinoTrace` 用同样方式断言路径 / Basic Auth / 非空 payload，不依赖真实账号；`eval` 侧由 `TestRunWithLangfuse` 覆盖。
+
+实现要点：
+
+- `obs/langfuse.go` 把 `*langfuse.CallbackHandler` 包成 nil 安全的 `obs.Langfuse`（`Handler / StartTrace / EndTrace / Flush / Shutdown`）：未配置时所有调用都是空操作，调用方不用到处写 `if`。
+- `CollapseAgentInternalSpans: true`：折叠 Eino Agent 内部的 ReAct Graph / Chain / Lambda 包装层，只留 Agent、模型、工具、子 Agent。
+- `MaskFunc: MaskSecrets`：发送前把 `oc_sk_... / sk-... / pk-lf-... / sk-lf-...` 替换成 `***`，避免工具输出或模型复述把密钥带进第三方。
+- `cmd/eval` 改为 `main → os.Exit(run())`，让 `defer lf.Shutdown()` 在退出码 1/2 时也能执行，不丢最后一批 trace。
+- `eval.Run(..., eval.WithLangfuse(lf))`：每条用例 `StartTrace("eval."+caseID, runID+"-"+caseID, "eval", "case:"+caseID)`，评测结束前自动 `Flush`。
+
 ## 目录结构
 
 ```text
@@ -67,7 +112,7 @@ AgentEino/
 │   ├── team.go         # DeepAgents 多 Agent: planner + researcher + analyst
 │   ├── agent_test.go
 │   └── team_test.go    # 假模型验证 task 委派闭环
-├── obs/          # Eino Callback -> JSONL 全链路 trace 与 Summary 聚合
+├── obs/          # trace.go: Eino Callback -> JSONL + Summary 聚合; langfuse.go: 官方 Langfuse v2 回调 OTLP 上报
 ├── eval/         # 断言式评测集: contains / not_contains / tool_used / max_tokens / max_duration_ms
 │   ├── eval.go / cases.go / eval_test.go
 ├── cmd/
@@ -86,7 +131,7 @@ AgentEino/
 | 运行入口 | `adk.NewRunner` + `Runner.Query` 事件迭代 | `Session.Ask` 直接返回字符串 |
 | 工具报错恢复 | `ToolCallMiddlewares` + `RecoverToolError()` | execute 里不 return err，转 observation |
 | 重试 | `ModelRetryConfig{MaxRetries: 3}`（内置指数退避+抖动） | 自写 `doChat` 循环 + `Retry-After` |
-| 可观测 | `callbacks.NewHandlerBuilder()` + `adk.WithCallbacks` | 自己 `fmt.Printf` 轨迹 |
+| 可观测 | `callbacks.NewHandlerBuilder()` + `adk.WithCallbacks`；可选叠加官方 `callbacks/langfuse/v2`（OTLP/HTTP 上报） | 自己 `fmt.Printf` 轨迹 |
 | 多 Agent 协作 | `prebuilt/deep.New`：内置 `write_todos` + `task` 委派工具，`SubAgents` 声明子 Agent | 自写 `Team` + `DelegateTool`，手写主角/执行者提示词 |
 | 评测 | 自建 `eval` 包（断言 + 报告） | 只有接口级单测 |
 
@@ -99,11 +144,14 @@ AgentEino/
 5. **DeepAgent 的 `task` 工具参数是内定的**：`{"subagent_type": "analyst", "description": "..."}`，不是自己设计的 `delegate` 字段；子 Agent 用 `adk.NewChatModelAgent` 构造后放进 `deep.Config.SubAgents`，`WithoutGeneralSubAgent: true` 关掉默认的万能子 Agent，避免 planner 绕过分工自己干活。
 6. **多 Agent 的 token 预算要按量级放宽**：planner 的 system prompt + `task`/`write_todos` 的 schema 加子 Agent 输入，单次委派实测 9.7k~28.5k token，单 Agent 的 2000 阈值不能直接套用（`deep-delegate-calc` 一开始就因 8000 预算挂了）。
 7. **`prebuilt/deep` 会带出 `adk/filesystem` 间接依赖**（`github.com/bmatcuk/doublestar/v4`），加完依赖要 `go mod tidy` 补 `go.sum`，否则 `go vet` 报 `missing go.sum entry`。
+8. **Langfuse 要选 `callbacks/langfuse/v2`**：`eino-ext` 的 v2 模块走原生 OTel OTLP/HTTP（`/api/public/otel/v1/traces` + Basic Auth），最低 Go 1.23；旧版 `callbacks/langfuse v0.1.3` 走已弃用的 `/api/public/ingestion`，不选。`go.mod` 的 `go` 指令因此升到 1.23.0（本机 Go 1.22 会自动切工具链编译）。
+9. **不要「用 Langfuse 替换 JSONL」**：评测断言吃的是本地 `obs.Summary()`，所以本地 `Recorder` 保留为事实来源，Langfuse 作为并行第二路 `callbacks.Handler` 挂上；`CollapseAgentInternalSpans: true` 折叠 ReAct Graph/Lambda 噪声，`MaskSecrets`（`MaskFunc`）在发送前把 `oc_sk_/sk-/pk-lf-/sk-lf-` 打码。
+10. **短命进程会丢最后一批 trace**：OTel 是批量异步导出，`cmd/eval` 原本直接 `os.Exit` 会跳过 `defer lf.Shutdown()`；改成 `main → os.Exit(run())` 并在评测后用 15s ctx 显式 `Flush`，否则 Langfuse 面板可能一条都看不到。
 
 ## 下一步
 
 - [x] 用 Eino `DeepAgents`（PlanTask + TaskTool）做多 Agent 协作，与 agentdev-go 的 Team 对照
-- [ ] 接 `Traces` 到 Langfuse / OTel，把 JSONL 换成可视化
+- [x] 接 `Traces` 到 Langfuse / OTel：JSONL 保底 + Langfuse 可视化双路 trace（官方 v2 回调，未配置时静默降级）
 - [ ] 加 HITL（Interrupt/Resume）做写文件审批，补上 `publish_note` 类副作用工具
 - [ ] 评测集扩充到 20+ 用例，并接 GitHub Actions 定时真实模型回归
 - [ ] 尝试把评测报告转成 HTML 看板

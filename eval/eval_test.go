@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cloudwego/eino/schema"
 
@@ -166,5 +167,65 @@ func TestRunRecordsNoAnswer(t *testing.T) {
 	}
 	if report.Passed != 0 {
 		t.Fatalf("空回答应判为失败, 实际: %+v", report.Results[0])
+	}
+}
+
+// TestRunWithLangfuse 验证评测路径接入 Langfuse:
+// 每条用例照常落本地 JSONL, 同时整轮评测结束后 OTLP 请求已发往 Langfuse 端点。
+func TestRunWithLangfuse(t *testing.T) {
+	modelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"OK 56088"}}]}`)
+	}))
+	defer modelSrv.Close()
+
+	var posts atomic.Int32
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/api/public/otel/v1/traces") {
+			posts.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer collector.Close()
+
+	ctx := context.Background()
+	lf, err := obs.NewLangfuse(ctx, obs.LangfuseConfig{
+		Host: collector.URL, PublicKey: "pk-lf-test", SecretKey: "sk-lf-test",
+		ServiceName: "eino-agent-lab", Environment: "test",
+	})
+	if err != nil || !lf.Enabled() {
+		t.Fatalf("Langfuse 应启用: %v", err)
+	}
+	defer func() {
+		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = lf.Shutdown(sctx)
+	}()
+
+	cfg := config.Config{APIKey: "test-key", BaseURL: modelSrv.URL, Model: "fake", Root: t.TempDir(), SessionID: "t"}
+	runner, err := agent.NewRunner(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []eval.Case{
+		{ID: "c1", Name: "用例一", Question: "题一", Assertions: []eval.Assertion{{Kind: "contains", Value: "56088"}}},
+		{ID: "c2", Name: "用例二", Question: "题二", Assertions: []eval.Assertion{{Kind: "contains", Value: "56088"}}},
+	}
+	report, err := eval.Run(ctx, runner, cases, t.TempDir(), eval.WithLangfuse(lf))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Passed != 2 {
+		t.Fatalf("期望 2/2 通过, 实际 %d/%d: %+v", report.Passed, report.Total, report.Results)
+	}
+	for _, res := range report.Results {
+		if _, err := os.Stat(res.TraceFile); err != nil {
+			t.Errorf("本地 trace 仍应落盘: %v", err)
+		}
+	}
+	if posts.Load() == 0 {
+		t.Error("评测结束应已向 Langfuse 端点发出 OTLP 请求")
 	}
 }

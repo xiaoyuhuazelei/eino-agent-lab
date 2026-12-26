@@ -15,16 +15,29 @@ type Config struct {
 	Model     string
 	SessionID string
 	Root      string // 文件工具的工作根目录
+
+	// Langfuse 远端 trace(可选): 三项都配齐才启用, 否则只写本地 JSONL。
+	LangfuseHost      string
+	LangfusePublicKey string
+	LangfuseSecretKey string
+}
+
+// LangfuseEnabled 三项都配齐才启用 Langfuse 上报。
+func (c Config) LangfuseEnabled() bool {
+	return c.LangfuseHost != "" && c.LangfusePublicKey != "" && c.LangfuseSecretKey != ""
 }
 
 // Load 读取 .env(若存在) 与环境变量, 环境变量优先。
 func Load() (Config, error) {
 	_ = loadDotEnv(".env")
 	cfg := Config{
-		APIKey:    strings.TrimSpace(os.Getenv("DEEPSEEK_API_KEY")),
-		BaseURL:   strings.TrimSpace(os.Getenv("DEEPSEEK_BASE_URL")),
-		Model:     strings.TrimSpace(os.Getenv("DEEPSEEK_MODEL")),
-		SessionID: strings.TrimSpace(os.Getenv("AGENT_SESSION_ID")),
+		APIKey:            strings.TrimSpace(os.Getenv("DEEPSEEK_API_KEY")),
+		BaseURL:           strings.TrimSpace(os.Getenv("DEEPSEEK_BASE_URL")),
+		Model:             strings.TrimSpace(os.Getenv("DEEPSEEK_MODEL")),
+		SessionID:         strings.TrimSpace(os.Getenv("AGENT_SESSION_ID")),
+		LangfuseHost:      strings.TrimSpace(os.Getenv("LANGFUSE_HOST")),
+		LangfusePublicKey: strings.TrimSpace(os.Getenv("LANGFUSE_PUBLIC_KEY")),
+		LangfuseSecretKey: strings.TrimSpace(os.Getenv("LANGFUSE_SECRET_KEY")),
 	}
 	if cfg.APIKey == "" {
 		return cfg, errors.New("未找到 DEEPSEEK_API_KEY: 设置环境变量或在 .env 中填写")
@@ -44,6 +57,10 @@ func Load() (Config, error) {
 	}
 	if cfg.SessionID == "" {
 		cfg.SessionID = "eino-agent-lab"
+	}
+	// 只填了 key 没填 host 时, 默认走 Langfuse Cloud(EU 区)
+	if cfg.LangfuseHost == "" && cfg.LangfusePublicKey != "" && cfg.LangfuseSecretKey != "" {
+		cfg.LangfuseHost = "https://cloud.langfuse.com"
 	}
 	root, err := os.Getwd()
 	if err != nil {
