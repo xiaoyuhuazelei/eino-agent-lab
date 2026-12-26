@@ -1,3 +1,4 @@
 .env
 traces/
+notes/
 *.exe

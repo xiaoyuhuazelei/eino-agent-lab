@@ -63,16 +63,25 @@ func NewModel(ctx context.Context, cfg config.Config) (*openai.ChatModel, error)
 }
 
 // NewRunner 装配一个带工具、重试与 system prompt 的 Eino Runner。
+// checkpoint 默认落在 <Root>/traces/checkpoints, 供 HITL 审批中断/恢复使用。
 func NewRunner(ctx context.Context, cfg config.Config) (*adk.Runner, error) {
+	return NewRunnerWithStore(ctx, cfg, CheckPointStoreFor(cfg))
+}
+
+// NewRunnerWithStore 与 NewRunner 相同, 但允许调用方传入共享的 CheckPointStore
+// (CLI 要在审批流程正常结束后清理对应 checkpoint 文件)。
+func NewRunnerWithStore(ctx context.Context, cfg config.Config, store adk.CheckPointStore) (*adk.Runner, error) {
 	chatModel, err := NewModel(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
 	fs := FileTools{Root: cfg.Root}
 	a, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
-		Name:          "eino-assistant",
-		Description:   "一个能读写项目文件、做精确计算与查看时间的编程助手",
-		Instruction:   "你是一个简洁的编程助手。需要查项目文件、精确计算或查时间时调用工具; 拿到结果后再用中文回答。回答简短准确, 引用代码时指出文件名和行号。",
+		Name:        "eino-assistant",
+		Description: "一个能读写项目文件、做精确计算、查时间与发布笔记的编程助手",
+		Instruction: "你是一个简洁的编程助手。需要查项目文件、精确计算或查时间时调用工具; 拿到结果后再用中文回答。" +
+			"写文件用 write_file, 发布笔记用 publish_note: 这两个工具有副作用, 执行前会暂停等待用户审批;" +
+			"如果审批被拒绝, 如实说明没有执行, 不要反复重试同一操作。回答简短准确, 引用代码时指出文件名和行号。",
 		Model:         chatModel,
 		MaxIterations: 8,
 		ToolsConfig: adk.ToolsConfig{
@@ -82,9 +91,16 @@ func NewRunner(ctx context.Context, cfg config.Config) (*adk.Runner, error) {
 					NewNowTool(),
 					NewListFilesTool(fs),
 					NewReadFileTool(fs),
+					NewWriteFileTool(fs),
+					NewPublishNoteTool(fs),
 				},
+				// 中间件顺序: 审批在最外层, 报错恢复在内层。
+				// 写/发布类工具先中断等人工批准, 批准后才真正执行; 拒绝时直接返回说明, 不算错误。
 				// 工具报错不中断 Agent, 而是变成 observation 交还模型自行调整。
-				ToolCallMiddlewares: []compose.ToolMiddleware{RecoverToolError()},
+				ToolCallMiddlewares: []compose.ToolMiddleware{
+					RequireApproval("该工具会写入/发布工作区文件, 需要人工确认", "write_file", "publish_note"),
+					RecoverToolError(),
+				},
 			},
 		},
 		// 框架内置指数退避 + 抖动重试, 与手写 agentcore 的自定义重试形成对照。
@@ -95,7 +111,7 @@ func NewRunner(ctx context.Context, cfg config.Config) (*adk.Runner, error) {
 	if err != nil {
 		return nil, err
 	}
-	return adk.NewRunner(ctx, adk.RunnerConfig{Agent: a}), nil
+	return adk.NewRunner(ctx, adk.RunnerConfig{Agent: a, CheckPointStore: store}), nil
 }
 
 // RecoverToolError 把工具执行错误转成可读文本回传给模型, 而不是中断整轮 Agent。
@@ -106,6 +122,10 @@ func RecoverToolError() compose.ToolMiddleware {
 			return func(ctx context.Context, in *compose.ToolInput) (*compose.ToolOutput, error) {
 				out, err := next(ctx, in)
 				if err != nil {
+					// 中断信号(如等待人工审批)不是工具错误, 必须原样上抛, 否则 HITL 会被吞掉失效。
+					if _, ok := compose.IsInterruptRerunError(err); ok {
+						return nil, err
+					}
 					return &compose.ToolOutput{Result: "工具报错: " + err.Error() + " (请调整方案, 不要原样重试)"}, nil
 				}
 				return out, nil
@@ -192,12 +212,18 @@ func (f FileTools) safePath(rel string) (string, error) {
 		return "", errors.New("禁止访问工作目录之外的路径")
 	}
 	for _, seg := range strings.Split(filepath.ToSlash(r), "/") {
-		low := strings.ToLower(seg)
-		if blockedNames[low] || strings.HasSuffix(low, ".env") {
+		if isSensitiveName(seg) {
 			return "", errors.New("禁止访问敏感文件或目录")
 		}
 	}
 	return full, nil
+}
+
+// isSensitiveName 判断单个路径片段是否属于禁止访问的敏感文件/目录:
+// .env 及其变体(.env.local / .env.production 等)、.git、.workbuddy 等。
+func isSensitiveName(name string) bool {
+	low := strings.ToLower(name)
+	return blockedNames[low] || low == ".env" || strings.HasPrefix(low, ".env.") || strings.HasSuffix(low, ".env")
 }
 
 type listInput struct {
@@ -225,7 +251,7 @@ func NewListFilesTool(fs FileTools) tool.InvokableTool {
 			}
 			var out []string
 			for _, e := range entries {
-				if blockedNames[strings.ToLower(e.Name())] || strings.HasSuffix(strings.ToLower(e.Name()), ".env") {
+				if isSensitiveName(e.Name()) {
 					continue
 				}
 				if e.IsDir() {

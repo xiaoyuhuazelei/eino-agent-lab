@@ -10,7 +10,8 @@ func DefaultCases() []Case {
 			Assertions: []Assertion{
 				{Kind: "contains", Value: "56088"},
 				{Kind: "tool_used", Value: "calculator"},
-				{Kind: "max_tokens", Threshold: 2000},
+				// 加入写/发布工具后工具声明占固定输入 token(实测 1.7k 左右), 预算留出余量。
+				{Kind: "max_tokens", Threshold: 2500},
 			},
 		},
 		{

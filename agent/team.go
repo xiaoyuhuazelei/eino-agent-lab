@@ -98,5 +98,5 @@ func NewDeepRunner(ctx context.Context, cfg config.Config) (*adk.Runner, error) 
 		return nil, err
 	}
 
-	return adk.NewRunner(ctx, adk.RunnerConfig{Agent: planner}), nil
+	return adk.NewRunner(ctx, adk.RunnerConfig{Agent: planner, CheckPointStore: CheckPointStoreFor(cfg)}), nil
 }

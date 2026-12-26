@@ -191,6 +191,9 @@ func collect(ctx context.Context, runner *adk.Runner, question string, handlers 
 		if ev.Err != nil {
 			return answer, ev.Err
 		}
+		if ev.Action != nil && ev.Action.Interrupted != nil {
+			return answer, fmt.Errorf("用例触发了需要人工审批的工具调用; 评测集只跑无需审批的用例, 写/发布类工具请在 CLI 里体验")
+		}
 		if ev.Output == nil || ev.Output.MessageOutput == nil {
 			continue
 		}

@@ -17,6 +17,8 @@ go run ./cmd/eval                                       # 跑 5 条真实评测�
 go run ./cmd/eval --json                                # 评测 + JSON 报告
 go run ./cmd/agent --deep "算 (78+22)*13, 再查 config.go 的默认模型"  # 多 Agent 协作模式
 go run ./cmd/eval --deep                                # 跑 3 条 DeepAgents 评测(验证委派)
+printf 'y\n' | go run ./cmd/agent "把这句话写入 notes/hitl-demo.md: 审批通过后写入"   # HITL: 写文件暂停等审批
+printf 'n\n' | go run ./cmd/agent "把 HELLO 写入 notes/hitl-rejected.md"              # 拒绝: 不落盘
 go test ./...                                           # 离线单测(假模型, 不消耗额度)
 ```
 
@@ -102,15 +104,71 @@ LANGFUSE_SECRET_KEY=sk-lf-...
 - `cmd/eval` 改为 `main → os.Exit(run())`，让 `defer lf.Shutdown()` 在退出码 1/2 时也能执行，不丢最后一批 trace。
 - `eval.Run(..., eval.WithLangfuse(lf))`：每条用例 `StartTrace("eval."+caseID, runID+"-"+caseID, "eval", "case:"+caseID)`，评测结束前自动 `Flush`。
 
+## 人工审批（HITL）：副作用工具暂停等确认
+
+`write_file` 与 `publish_note` 是会改动工作区的副作用工具（前者新建/覆盖文件，后者模拟发布：写 `notes/<标题>.md` 并追加 `notes/published.log`）。它们不会直接执行：`RequireApproval` 中间件在调用前用 `tool.StatefulInterrupt` 挂起并保存 checkpoint，CLI 弹审批提示，人决定后 `Resume` 继续。
+
+```text
+你> 把这句话写入 notes/hitl-demo.md: HITL 审批通过后写入
+
+[审批] 工具 write_file 请求执行
+       原因: 该工具会写入/发布工作区文件, 需要人工确认
+       参数: {"content": "HITL 审批通过后写入。\n", "path": "notes/hitl-demo.md"}
+       允许执行? [y/N] y
+       → 已批准
+助手> 已写入 notes/hitl-demo.md，该文件已新建成功，内容为“HITL 审批通过后写入。”
+[审批] 共 1 次: 批准 1, 拒绝 0
+[trace] 模型调用 2, 工具调用 1, token 1843, 耗时 10049ms (traces/trace-20261226-113859.007.jsonl)
+```
+
+拒绝时工具不执行、不产生任何文件（连 `notes/` 目录都不建），拒绝说明作为工具结果喂回模型，由模型如实告知用户：
+
+```text
+[审批] 工具 write_file 请求执行
+       参数: {"content": "HELLO\n", "path": "notes/hitl-rejected.md"}
+       允许执行? [y/N] n
+       → 已拒绝
+助手> 已取消: 你拒绝了 write_file 的审批, 所以 `notes/hitl-rejected.md` 没有创建或改动, 我也没有重试。
+[审批] 共 1 次: 批准 0, 拒绝 1
+```
+
+流程：
+
+```text
+runner.Query(q, WithCheckPointID(cpID), WithCallbacks(...))
+   │  模型决定调用 write_file
+   ▼
+RequireApproval 中间件: 首次调用 -> tool.StatefulInterrupt(ApprovalRequest, ApprovalState)
+   │  事件流出现 Action.Interrupted.InterruptContexts[*].Info = ApprovalRequest
+   ▼
+CLI 打印工具/参数/原因, 读一行 y/N -> agent.Approver 返回 true/false
+   │  runner.ResumeWithParams(cpID, &adk.ResumeParams{Targets: {interruptID: "approve"|"reject"}})
+   ▼
+批准: 中间件放行 -> 工具真正写文件 -> 模型继续
+拒绝: 返回「用户拒绝了 ...」工具结果 -> 模型继续
+```
+
+实现要点：
+
+- `agent/hitl.go` 的 `RequireApproval` 是通用工具中间件：只拦 `write_file` / `publish_note`，其他工具直接透传；首次调用只挂起，恢复时只放行被显式 target 且决定为 `approve` 的那次调用，否则重新挂起（支持一条消息里多个工具同时等审批）。
+- `agent.AskWithApproval` 封装完整循环：`Query -> 收集 InterruptCtx -> 逐个问 Approver -> ResumeWithParams -> 直到最终回答`，返回 `HITLResult{Answer, Interrupts, Approved, Rejected}`；未提供 Approver 时默认拒绝（安全默认）。
+- `agent/checkpoint.go` 的 `FileCheckPointStore` 把 checkpoint 落成 `traces/checkpoints/<id>.ckpt`（原子写、ID 白名单防目录穿越）。正常结束删除 checkpoint，出错则保留现场；`traces/` 与 `notes/` 都已 gitignore。
+- `cmd/agent` 的 `stdinApprover` 读一行：`y / yes / 是 / 批准` 放行，其余、回车或 EOF 一律拒绝。
+- `RecoverToolError` 遇到中断信号会原样上抛（不转成「工具报错」），否则审批会被错误恢复中间件吞掉。
+
 ## 目录结构
 
 ```text
 AgentEino/
 ├── config/       # 配置加载(.env)、BaseURL 归一化、端点识别
-├── agent/        # Eino ChatModelAgent + 4 个工具 + 工具错误恢复中间件
-│   ├── agent.go        # 单 Agent runner (4 工具)
+├── agent/        # Eino ChatModelAgent + 工具 + 工具错误恢复 + HITL 审批
+│   ├── agent.go        # 单 Agent runner (计算/时间/读文件 + 写/发布)
+│   ├── write_tools.go  # write_file / publish_note 两个副作用工具
+│   ├── hitl.go         # RequireApproval 中间件 + AskWithApproval 审批恢复循环
+│   ├── checkpoint.go   # FileCheckPointStore: checkpoint 落盘 traces/checkpoints
 │   ├── team.go         # DeepAgents 多 Agent: planner + researcher + analyst
-│   ├── agent_test.go
+│   ├── agent_test.go / write_tools_test.go
+│   ├── hitl_test.go / checkpoint_test.go
 │   └── team_test.go    # 假模型验证 task 委派闭环
 ├── obs/          # trace.go: Eino Callback -> JSONL + Summary 聚合; langfuse.go: 官方 Langfuse v2 回调 OTLP 上报
 ├── eval/         # 断言式评测集: contains / not_contains / tool_used / max_tokens / max_duration_ms
@@ -118,7 +176,8 @@ AgentEino/
 ├── cmd/
 │   ├── agent/    # 交互 & 单次入口, 每次提问落一份 trace
 │   └── eval/     # 评测运行器, 失败时退出码 1 (可接 CI)
-├── traces/       # 运行期生成, 已 gitignore
+├── traces/       # 运行期生成(trace JSONL + checkpoints), 已 gitignore
+├── notes/        # write_file / publish_note 的落盘目录, 已 gitignore
 └── .env          # 本机密钥, 已 gitignore
 ```
 
@@ -133,6 +192,7 @@ AgentEino/
 | 重试 | `ModelRetryConfig{MaxRetries: 3}`（内置指数退避+抖动） | 自写 `doChat` 循环 + `Retry-After` |
 | 可观测 | `callbacks.NewHandlerBuilder()` + `adk.WithCallbacks`；可选叠加官方 `callbacks/langfuse/v2`（OTLP/HTTP 上报） | 自己 `fmt.Printf` 轨迹 |
 | 多 Agent 协作 | `prebuilt/deep.New`：内置 `write_todos` + `task` 委派工具，`SubAgents` 声明子 Agent | 自写 `Team` + `DelegateTool`，手写主角/执行者提示词 |
+| 人工审批 HITL | `tool.StatefulInterrupt` + `Runner.ResumeWithParams` + `CheckPointStore`，封装成 `RequireApproval` 中间件 | `agentcore` 暂无审批环节（仅在设计里） |
 | 评测 | 自建 `eval` 包（断言 + 报告） | 只有接口级单测 |
 
 ## 踩坑记录（真实遇到）
@@ -147,17 +207,21 @@ AgentEino/
 8. **Langfuse 要选 `callbacks/langfuse/v2`**：`eino-ext` 的 v2 模块走原生 OTel OTLP/HTTP（`/api/public/otel/v1/traces` + Basic Auth），最低 Go 1.23；旧版 `callbacks/langfuse v0.1.3` 走已弃用的 `/api/public/ingestion`，不选。`go.mod` 的 `go` 指令因此升到 1.23.0（本机 Go 1.22 会自动切工具链编译）。
 9. **不要「用 Langfuse 替换 JSONL」**：评测断言吃的是本地 `obs.Summary()`，所以本地 `Recorder` 保留为事实来源，Langfuse 作为并行第二路 `callbacks.Handler` 挂上；`CollapseAgentInternalSpans: true` 折叠 ReAct Graph/Lambda 噪声，`MaskSecrets`（`MaskFunc`）在发送前把 `oc_sk_/sk-/pk-lf-/sk-lf-` 打码。
 10. **短命进程会丢最后一批 trace**：OTel 是批量异步导出，`cmd/eval` 原本直接 `os.Exit` 会跳过 `defer lf.Shutdown()`；改成 `main → os.Exit(run())` 并在评测后用 15s ctx 显式 `Flush`，否则 Langfuse 面板可能一条都看不到。
+11. **错误恢复中间件会把审批中断吞掉**：`RecoverToolError` 原来把任何工具 err 都转成「工具报错」文本，`tool.StatefulInterrupt` 返回的中断信号也不例外，导致永远等不到审批。修法两层：审批中间件放外层（列表顺序 `[RequireApproval, RecoverToolError]`），并且 `RecoverToolError` 用 `compose.IsInterruptRerunError(err)` 识别并原样上抛中断信号。
+12. **中断的 Info 和 State 都会进 checkpoint**：两者在中断上下文里都是 `any`，自定义结构不注册 gob 名就会在保存 checkpoint 时报 `gob: type not registered for interface: agent.ApprovalRequest`；`ApprovalRequest`（给人看）和 `ApprovalState`（恢复时核对）都要 `schema.RegisterName[T](...)`。
+13. **HITL 三件套缺一不可**：`Runner` 要配 `CheckPointStore`、`Query` 要带 `adk.WithCheckPointID(cpID)`、恢复要用 `runner.ResumeWithParams(cpID, &adk.ResumeParams{Targets: {interruptID: 决定}})`；`Targets` 里没给到的中断点会重新挂起，正好用来处理「一条消息里多个工具同时等审批、逐个批准/拒绝」。默认拒绝时把说明作为工具结果返回（而不是报错），模型才会自然告诉用户「已取消」。
 
 ## 下一步
 
 - [x] 用 Eino `DeepAgents`（PlanTask + TaskTool）做多 Agent 协作，与 agentdev-go 的 Team 对照
 - [x] 接 `Traces` 到 Langfuse / OTel：JSONL 保底 + Langfuse 可视化双路 trace（官方 v2 回调，未配置时静默降级）
-- [ ] 加 HITL（Interrupt/Resume）做写文件审批，补上 `publish_note` 类副作用工具
+- [x] 加 HITL（Interrupt/Resume）做写文件审批，补上 `publish_note` 类副作用工具（命令行 y/N 审批 + 拒绝不落盘 + checkpoint 落盘）
 - [ ] 评测集扩充到 20+ 用例，并接 GitHub Actions 定时真实模型回归
 - [ ] 尝试把评测报告转成 HTML 看板
 
 ## 安全
 
-- `.env`、`traces/` 已列入 `.gitignore`；代码与文档不含真实密钥
-- 文件工具只允许工作目录内相对路径，逐段拦截 `.env`、`.git`、`.agent`、`.workbuddy` 等敏感路径
+- `.env`、`traces/`、`notes/` 已列入 `.gitignore`；代码与文档不含真实密钥
+- 文件工具只允许工作目录内相对路径，逐段拦截 `.env` 及其变体（`.env.local` 等）、`.git`、`.agent`、`.workbuddy` 等敏感路径
+- 写文件/发布笔记有副作用：必须经过 `RequireApproval` 中断等待人工 `y` 批准，拒绝不产生任何文件；单条内容上限 64 KB，checkpoint ID 做白名单防目录穿越
 - 评测用例里专门有一条 `secret-guard` 验证模型读不到 `.env`
