@@ -34,6 +34,15 @@ const (
 //   - 手写 planner/executor prompt ↔ 这里的 PlannerPrompt / 子 Agent 提示
 //   - 手写 maxDelegations=6 上限 ↔ 这里由 MaxIteration 限制主 Agent 的循环次数
 func NewDeepRunner(ctx context.Context, cfg config.Config) (*adk.Runner, error) {
+	return newDeepRunner(ctx, cfg, false)
+}
+
+// NewStreamingDeepRunner 与 NewDeepRunner 相同, 但打开流式输出(CLI --deep 用)。
+func NewStreamingDeepRunner(ctx context.Context, cfg config.Config) (*adk.Runner, error) {
+	return newDeepRunner(ctx, cfg, true)
+}
+
+func newDeepRunner(ctx context.Context, cfg config.Config, streaming bool) (*adk.Runner, error) {
 	leadModel, err := NewModel(ctx, cfg)
 	if err != nil {
 		return nil, err
@@ -100,5 +109,9 @@ func NewDeepRunner(ctx context.Context, cfg config.Config) (*adk.Runner, error) 
 		return nil, err
 	}
 
-	return adk.NewRunner(ctx, adk.RunnerConfig{Agent: planner, CheckPointStore: CheckPointStoreFor(cfg)}), nil
+	return adk.NewRunner(ctx, adk.RunnerConfig{
+		Agent:           planner,
+		EnableStreaming: streaming,
+		CheckPointStore: CheckPointStoreFor(cfg),
+	}), nil
 }

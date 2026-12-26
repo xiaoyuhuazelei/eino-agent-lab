@@ -62,15 +62,30 @@ func NewModel(ctx context.Context, cfg config.Config) (*openai.ChatModel, error)
 	return openai.NewChatModel(ctx, opts)
 }
 
-// NewRunner 装配一个带工具、重试与 system prompt 的 Eino Runner。
+// NewRunner 装配一个带工具、重试与 system prompt 的 Eino Runner(非流式, 评测用)。
 // checkpoint 默认落在 <Root>/traces/checkpoints, 供 HITL 审批中断/恢复使用。
 func NewRunner(ctx context.Context, cfg config.Config) (*adk.Runner, error) {
 	return NewRunnerWithStore(ctx, cfg, CheckPointStoreFor(cfg))
 }
 
+// NewStreamingRunner 与 NewRunner 相同, 但打开 RunnerConfig.EnableStreaming,
+// 模型输出以流式事件到达, 配合 AskWithMessages 的 onMessage 增量打印(CLI 用)。
+func NewStreamingRunner(ctx context.Context, cfg config.Config) (*adk.Runner, error) {
+	return NewStreamingRunnerWithStore(ctx, cfg, CheckPointStoreFor(cfg))
+}
+
 // NewRunnerWithStore 与 NewRunner 相同, 但允许调用方传入共享的 CheckPointStore
 // (CLI 要在审批流程正常结束后清理对应 checkpoint 文件)。
 func NewRunnerWithStore(ctx context.Context, cfg config.Config, store adk.CheckPointStore) (*adk.Runner, error) {
+	return newRunner(ctx, cfg, store, false)
+}
+
+// NewStreamingRunnerWithStore 是 NewStreamingRunner 的可注入 checkpoint store 版本。
+func NewStreamingRunnerWithStore(ctx context.Context, cfg config.Config, store adk.CheckPointStore) (*adk.Runner, error) {
+	return newRunner(ctx, cfg, store, true)
+}
+
+func newRunner(ctx context.Context, cfg config.Config, store adk.CheckPointStore, streaming bool) (*adk.Runner, error) {
 	chatModel, err := NewModel(ctx, cfg)
 	if err != nil {
 		return nil, err
@@ -111,7 +126,11 @@ func NewRunnerWithStore(ctx context.Context, cfg config.Config, store adk.CheckP
 	if err != nil {
 		return nil, err
 	}
-	return adk.NewRunner(ctx, adk.RunnerConfig{Agent: a, CheckPointStore: store}), nil
+	return adk.NewRunner(ctx, adk.RunnerConfig{
+		Agent:           a,
+		EnableStreaming: streaming,
+		CheckPointStore: store,
+	}), nil
 }
 
 // RecoverToolError 把工具执行错误转成可读文本回传给模型, 而不是中断整轮 Agent。

@@ -4,9 +4,12 @@ package obs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,6 +17,7 @@ import (
 	"github.com/cloudwego/eino/components"
 	modelcb "github.com/cloudwego/eino/components/model"
 	toolcb "github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/schema"
 )
 
 type startKey struct{}
@@ -50,6 +54,7 @@ type Recorder struct {
 	file  *os.File
 	enc   *json.Encoder
 	spans []Span
+	wg    sync.WaitGroup // 流式回调: chunk 收完才落 span, Summary/Close 需等待
 }
 
 // NewRecorder 在 dir 下创建 trace-<id>.jsonl, dir 为空时只留内存。
@@ -78,6 +83,7 @@ func (discardWriter) Write(p []byte) (int, error) { return len(p), nil }
 
 // Close 关闭底层文件。
 func (r *Recorder) Close() error {
+	r.wg.Wait() // 等流式 span 落盘后再关文件
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.file != nil {
@@ -87,6 +93,7 @@ func (r *Recorder) Close() error {
 }
 
 // Handler 返回可直接传给 adk.WithCallbacks 的回调处理器。
+// 非流式走 OnEnd, 流式组件走 OnEndWithStreamOutput(拿到的是 chunk 流, 需异步收完再记账)。
 func (r *Recorder) Handler() callbacks.Handler {
 	return callbacks.NewHandlerBuilder().
 		OnStartFn(func(ctx context.Context, info *callbacks.RunInfo, _ callbacks.CallbackInput) context.Context {
@@ -100,19 +107,91 @@ func (r *Recorder) Handler() callbacks.Handler {
 			r.record(ctx, info, nil, err.Error())
 			return ctx
 		}).
+		OnEndWithStreamOutputFn(func(ctx context.Context, info *callbacks.RunInfo, output *schema.StreamReader[callbacks.CallbackOutput]) context.Context {
+			if output == nil {
+				return ctx
+			}
+			// 回调在流对象刚创建时同步触发, 此时同步读副本会和主消费方互相等待而卡死;
+			// 框架给每个 handler 独立副本, 所以在后台协程消费到 EOF 并 Close。
+			r.wg.Add(1)
+			go func() {
+				defer r.wg.Done()
+				r.recordStream(ctx, info, output)
+			}()
+			return ctx
+		}).
 		Build()
 }
 
-func (r *Recorder) record(ctx context.Context, info *callbacks.RunInfo, output callbacks.CallbackOutput, errMsg string) {
-	span := Span{Time: time.Now()}
+// recordStream 消费流式副本, 把增量 chunk 拼成一次完整调用记录(耗时算到流结束)。
+func (r *Recorder) recordStream(ctx context.Context, info *callbacks.RunInfo, output *schema.StreamReader[callbacks.CallbackOutput]) {
+	defer output.Close()
+	span := baseSpan(info)
+	var text strings.Builder
+	var usage *modelcb.TokenUsage
+	for {
+		chunk, err := output.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			span.Error = err.Error()
+			break
+		}
+		if info == nil {
+			continue
+		}
+		switch info.Component {
+		case components.ComponentOfChatModel:
+			if co := modelcb.ConvCallbackOutput(chunk); co != nil {
+				if co.Message != nil && co.Message.Content != "" {
+					text.WriteString(co.Message.Content)
+				}
+				// 流式下 usage 通常只在最后一个 chunk 给出; 取最近一次非零值
+				if co.TokenUsage != nil && (co.TokenUsage.TotalTokens > 0 || co.TokenUsage.PromptTokens > 0 || co.TokenUsage.CompletionTokens > 0) {
+					u := *co.TokenUsage
+					usage = &u
+				}
+			}
+		case components.ComponentOfTool:
+			if to := toolcb.ConvCallbackOutput(chunk); to != nil && to.Response != "" {
+				text.WriteString(to.Response)
+			}
+		}
+	}
+	if text.Len() > 0 {
+		span.Output = truncate(text.String(), 400)
+	}
+	if usage != nil {
+		span.PromptTokens = usage.PromptTokens
+		span.CompTokens = usage.CompletionTokens
+		span.TotalTokens = usage.TotalTokens
+	}
+	stampSpan(ctx, &span)
+	r.appendSpan(span)
+}
+
+// baseSpan 填好组件标识; 输出/耗时由调用方补。
+func baseSpan(info *callbacks.RunInfo) Span {
+	var span Span
 	if info != nil {
 		span.Component = string(info.Component)
 		span.Name = info.Name
 		span.Type = info.Type
 	}
+	return span
+}
+
+// stampSpan 在调用结束/流读完后填入结束时间与耗时。
+func stampSpan(ctx context.Context, span *Span) {
+	span.Time = time.Now()
 	if start, ok := ctx.Value(startKey{}).(time.Time); ok {
 		span.DurationMs = time.Since(start).Milliseconds()
 	}
+}
+
+func (r *Recorder) record(ctx context.Context, info *callbacks.RunInfo, output callbacks.CallbackOutput, errMsg string) {
+	span := baseSpan(info)
 	if errMsg != "" {
 		span.Error = errMsg
 	}
@@ -135,14 +214,20 @@ func (r *Recorder) record(ctx context.Context, info *callbacks.RunInfo, output c
 			}
 		}
 	}
+	stampSpan(ctx, &span)
+	r.appendSpan(span)
+}
+
+func (r *Recorder) appendSpan(span Span) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.spans = append(r.spans, span)
 	_ = r.enc.Encode(span)
 }
 
-// Spans 返回已记录的快照。
+// Spans 返回已记录的快照(等待流式回调的后台协程收完 chunk)。
 func (r *Recorder) Spans() []Span {
+	r.wg.Wait()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]Span(nil), r.spans...)

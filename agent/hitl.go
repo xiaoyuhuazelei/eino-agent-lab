@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"strings"
 
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/tool"
@@ -105,19 +107,33 @@ type pendingApproval struct {
 //
 // cpID 是本次执行的 checkpoint 键(需符合 FileCheckPointStore 的 ID 规则)。
 // 正常完成后会删除对应 checkpoint; 出错时保留现场便于排查。
+//
+// onMessage 是回答文本回调: 非流式 Runner 每收到一条 assistant 消息回调一次完整文本;
+// 流式 Runner(RunnerConfig.EnableStreaming=true)按增量片段回调, 拼接起来才是完整文本。
+// 无论是否流式, 最终完整文本都在 HITLResult.Answer 里。
 func AskWithApproval(ctx context.Context, runner *adk.Runner, store adk.CheckPointStore, cpID, question string,
 	approver Approver, onMessage func(string), opts ...adk.AgentRunOption) (*HITLResult, error) {
+	return AskWithMessages(ctx, runner, store, cpID, []*schema.Message{schema.UserMessage(question)}, approver, onMessage, opts...)
+}
+
+// AskWithMessages 与 AskWithApproval 相同, 但直接接收完整对话历史(多轮会话:
+// 依次 user/assistant/user... 的消息列表, 最后一条是本轮用户输入)。
+func AskWithMessages(ctx context.Context, runner *adk.Runner, store adk.CheckPointStore, cpID string,
+	msgs []*schema.Message, approver Approver, onMessage func(string), opts ...adk.AgentRunOption) (*HITLResult, error) {
 	if runner == nil {
 		return nil, errors.New("runner 不能为空")
 	}
 	if store == nil {
 		return nil, errors.New("HITL 需要 CheckPointStore 保存中断现场")
 	}
+	if len(msgs) == 0 {
+		return nil, errors.New("对话消息不能为空")
+	}
 	res := &HITLResult{}
 	runOpts := append([]adk.AgentRunOption{}, opts...)
 	runOpts = append(runOpts, adk.WithCheckPointID(cpID))
 
-	iter := runner.Query(ctx, question, runOpts...)
+	iter := runner.Run(ctx, msgs, runOpts...)
 	for {
 		pending, interrupted, err := consumeHITL(iter, res, onMessage)
 		if err != nil {
@@ -186,7 +202,19 @@ func consumeHITL(iter *adk.AsyncIterator[*adk.AgentEvent], res *HITLResult, onMe
 		if ev.Output == nil || ev.Output.MessageOutput == nil {
 			continue
 		}
-		msg, msgErr := ev.Output.MessageOutput.GetMessage()
+		mo := ev.Output.MessageOutput
+		if mo.IsStreaming {
+			// 流式事件: assistant 文本按增量回调; 工具结果等其他角色的流不展示, 关闭即可
+			text, sErr := drainMessageStream(mo, onMessage)
+			if sErr != nil {
+				return pending, interrupted, sErr
+			}
+			if text != "" {
+				res.Answer = text
+			}
+			continue
+		}
+		msg, msgErr := mo.GetMessage()
 		if msgErr != nil {
 			return pending, interrupted, msgErr
 		}
@@ -198,6 +226,39 @@ func consumeHITL(iter *adk.AsyncIterator[*adk.AgentEvent], res *HITLResult, onMe
 			onMessage(msg.Content)
 		}
 	}
+}
+
+// drainMessageStream 消费一条流式消息事件并返回拼接后的完整文本。
+// 只有 assistant 角色会把增量交给 onMessage; 工具结果等流式事件直接关闭, 当作文本展示会造成日志噪声。
+func drainMessageStream(mo *adk.MessageVariant, onMessage func(string)) (string, error) {
+	if mo.MessageStream == nil {
+		return "", nil
+	}
+	defer mo.MessageStream.Close()
+	if mo.Role != "" && mo.Role != schema.Assistant {
+		return "", nil
+	}
+	var b strings.Builder
+	for {
+		chunk, err := mo.MessageStream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return b.String(), err
+		}
+		if chunk == nil || chunk.Content == "" {
+			continue
+		}
+		if chunk.Role != "" && chunk.Role != schema.Assistant {
+			continue
+		}
+		b.WriteString(chunk.Content)
+		if onMessage != nil {
+			onMessage(chunk.Content)
+		}
+	}
+	return b.String(), nil
 }
 
 // approvalRequestFromInfo 从中断上下文里取出审批请求; 只认我们的 ApprovalRequest,
