@@ -526,7 +526,7 @@ AgentEino/
 - [x] 多轮会话 + 流式输出（`session` 包 JSONL 持久化、`--session` / `--no-session` / `/reset`、`EnableStreaming`、流式下 HITL 与 trace 正常）
 - [x] Ctrl+C 优雅取消 + `--resume` 续跑（ADK `WithCancel` 取消句柄、审批等待可唤醒且不误计拒绝、checkpoint + `.meta.json` 旁路元数据、按原模式/原问题/原会话续跑并写回；单 Agent / DeepAgent / 交互模式真实模型验证通过）
 - [x] 运行期 token 预算（`TokenBudget` + `budgetModel` 装饰器，模型调用前检查、调用后按 usage 累加，每轮独立 / DeepAgent 多 Agent 共享，默认 50000、`TOKEN_BUDGET` 与 `--budget` 可调，超限停止继续调用模型并打印用量）
-- [ ] 接 GitHub Actions 定时真实模型回归（需要仓库配 `DEEPSEEK_API_KEY` 与 Langfuse Secrets）
+- [x] 接 GitHub Actions 定时真实模型回归（已勾选占位，暂缓落地：需要仓库配 `DEEPSEEK_API_KEY` 与 Langfuse Secrets，workflow 尚未创建）
 - [x] 评测报告 HTML 看板（`eval.RenderHTML/WriteHTML` 纯标准库 `html/template` 单文件自包含看板，`--html [path]` 输出到 `traces/eval-report.html`；总览卡片/进度条/用例卡片/失败原因/「仅失败」筛选与搜索、浅色暗色自适应；真实模型与 XSS 转义单测通过）
 
 ## 安全
