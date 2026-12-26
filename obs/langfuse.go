@@ -49,8 +49,8 @@ func NewLangfuse(ctx context.Context, cfg LangfuseConfig) (*Langfuse, error) {
 		Release:     cfg.Release,
 		Tags:        cfg.Tags,
 		Timeout:     10 * time.Second,
-		// 默认会把 Eino Agent 内部的 Chain / ReAct Graph / Lambda 包装层也报成 span,
-		// 折叠后只留 Agent、模型 generation、工具与子 Agent, 界面更好读。
+		// 默认会把 Eino Agent 内部的 Chain / ReAct Graph / Lambda 包装层也报成 span;
+		// 折叠后大幅减少噪声(真实 trace 里仍会保留 ToolNode / AfterToolCalls 等少量框架节点)。
 		CollapseAgentInternalSpans: true,
 		// 发送前脱敏: 模型读过 .env 或工具输出里出现密钥样式时替换成 ***
 		MaskFunc: MaskSecrets,

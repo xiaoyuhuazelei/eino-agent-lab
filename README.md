@@ -81,10 +81,12 @@ runner.Query(traceCtx, question, adk.WithCallbacks(handlers...))
 配置（`.env`，三项都填才启用；缺省静默降级，只写本地 JSONL）：
 
 ```bash
-LANGFUSE_HOST=https://cloud.langfuse.com          # 只填两个 key 时默认 Cloud(EU)
-LANGFUSE_PUBLIC_KEY=pk-lf-...
-LANGFUSE_SECRET_KEY=sk-lf-...
+LANGFUSE_HOST=https://jp.cloud.langfuse.com       # 区域要一致: JP/EU(cloud.langfuse.com)/US(us.cloud.langfuse.com); 只填两 key 默认 EU
+LANGFUSE_PUBLIC_KEY=cmy3vi...                     # Public Key: 项目 ID 形态 25 位串(旧版 pk-lf- 开头)
+LANGFUSE_SECRET_KEY=sk-lf-...                     # Secret Key: sk-lf- 开头的 42 位串
 ```
+
+> 两把 key 填反、或 Host 与项目所在区不一致，都会在发送时收到 `401 Unauthorized (Invalid credentials)`。2026-12-26 用 JP 区真实账号验证：CLI 与 `cmd/eval` 均上报成功，Langfuse v2 observations 接口能查到 `agent.ask` / `eval.*` 根 span、`eino-assistant` AGENT、`ChatModel` GENERATION（含 `usageDetails`）与 `calculator/read_file` 等 TOOL span。
 
 实测（把 `LANGFUSE_HOST` 指向本地假 OTLP 收集器，验证 CLI 整条链路：`config.Load → StartTrace → 双 handler → EndTrace → Flush → Shutdown`）：
 
@@ -99,7 +101,7 @@ LANGFUSE_SECRET_KEY=sk-lf-...
 实现要点：
 
 - `obs/langfuse.go` 把 `*langfuse.CallbackHandler` 包成 nil 安全的 `obs.Langfuse`（`Handler / StartTrace / EndTrace / Flush / Shutdown`）：未配置时所有调用都是空操作，调用方不用到处写 `if`。
-- `CollapseAgentInternalSpans: true`：折叠 Eino Agent 内部的 ReAct Graph / Chain / Lambda 包装层，只留 Agent、模型、工具、子 Agent。
+- `CollapseAgentInternalSpans: true`：折叠 Eino Agent 内部的 ReAct Graph / Chain / Lambda 包装层；实测真实 Cloud trace 里仍会保留少量框架节点 span（`ToolNode` / `AfterToolCalls` / `CancelCheck`），主体仍是 `agent.ask` / `eval.*` 根 span、`AGENT`、`ChatModel` GENERATION 与工具 TOOL span。
 - `MaskFunc: MaskSecrets`：发送前把 `oc_sk_... / sk-... / pk-lf-... / sk-lf-...` 替换成 `***`，避免工具输出或模型复述把密钥带进第三方。
 - `cmd/eval` 改为 `main → os.Exit(run())`，让 `defer lf.Shutdown()` 在退出码 1/2 时也能执行，不丢最后一批 trace。
 - `eval.Run(..., eval.WithLangfuse(lf))`：每条用例 `StartTrace("eval."+caseID, runID+"-"+caseID, "eval", "case:"+caseID)`，评测结束前自动 `Flush`。
@@ -210,6 +212,7 @@ AgentEino/
 11. **错误恢复中间件会把审批中断吞掉**：`RecoverToolError` 原来把任何工具 err 都转成「工具报错」文本，`tool.StatefulInterrupt` 返回的中断信号也不例外，导致永远等不到审批。修法两层：审批中间件放外层（列表顺序 `[RequireApproval, RecoverToolError]`），并且 `RecoverToolError` 用 `compose.IsInterruptRerunError(err)` 识别并原样上抛中断信号。
 12. **中断的 Info 和 State 都会进 checkpoint**：两者在中断上下文里都是 `any`，自定义结构不注册 gob 名就会在保存 checkpoint 时报 `gob: type not registered for interface: agent.ApprovalRequest`；`ApprovalRequest`（给人看）和 `ApprovalState`（恢复时核对）都要 `schema.RegisterName[T](...)`。
 13. **HITL 三件套缺一不可**：`Runner` 要配 `CheckPointStore`、`Query` 要带 `adk.WithCheckPointID(cpID)`、恢复要用 `runner.ResumeWithParams(cpID, &adk.ResumeParams{Targets: {interruptID: 决定}})`；`Targets` 里没给到的中断点会重新挂起，正好用来处理「一条消息里多个工具同时等审批、逐个批准/拒绝」。默认拒绝时把说明作为工具结果返回（而不是报错），模型才会自然告诉用户「已取消」。
+14. **Langfuse 密钥填反 / 区域不对都是 401**：Public Key 现在是项目 ID 形态的 25 位串（如 `cmy3vi...`，不是 `pk-lf-` 开头），Secret Key 才是 `sk-lf-` 开头的 42 位串；实际踩过把 `sk-lf-` 填进 `LANGFUSE_PUBLIC_KEY`、把项目 ID 填进 `LANGFUSE_SECRET_KEY`，报 `401 Invalid credentials`。Langfuse Cloud 于 2026-11-16 下线了 v1 `/api/public/traces`，自查已入库要改用 `GET /api/public/v2/observations?fields=core,basic,usage&fromStartTime=...&toStartTime=...`（按 `traceId` 分组）。
 
 ## 下一步
 
