@@ -24,13 +24,19 @@ func main() {
 }
 
 func run() int {
-	mode, jsonOut := "single", false
-	for _, a := range os.Args[1:] {
-		switch a {
-		case "--json":
+	args := os.Args[1:]
+	mode, jsonOut, only := "single", false, ""
+	for i := 0; i < len(args); i++ {
+		switch a := args[i]; {
+		case a == "--json":
 			jsonOut = true
-		case "--deep", "--mode=deep":
+		case a == "--deep" || a == "--mode=deep":
 			mode = "deep"
+		case a == "--only" && i+1 < len(args):
+			only = args[i+1]
+			i++
+		case strings.HasPrefix(a, "--only="):
+			only = strings.TrimPrefix(a, "--only=")
 		}
 	}
 
@@ -51,6 +57,13 @@ func run() int {
 	if err != nil {
 		fmt.Println("初始化失败:", err)
 		return 2
+	}
+	if only != "" {
+		cases = filterCases(cases, only)
+		if len(cases) == 0 {
+			fmt.Printf("--only 没有匹配的用例: %q (可用 --only id1,id2 跑指定用例)\n", only)
+			return 2
+		}
 	}
 
 	// Langfuse 可选: 未配置时为 nil, 只落本地 JSONL
@@ -95,6 +108,23 @@ func run() int {
 		return 1
 	}
 	return 0
+}
+
+// filterCases 按逗号分隔的用例 ID 精确筛选, 便于本地调试单条用例。
+func filterCases(cases []eval.Case, only string) []eval.Case {
+	want := make(map[string]bool)
+	for _, id := range strings.Split(only, ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			want[id] = true
+		}
+	}
+	var out []eval.Case
+	for _, c := range cases {
+		if want[c.ID] {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func printText(r *eval.Report) {
