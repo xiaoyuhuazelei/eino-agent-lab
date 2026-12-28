@@ -63,6 +63,21 @@ func TestParseArgs(t *testing.T) {
 			args: []string{"--html="},
 			want: evalOptions{mode: "single", htmlOut: true},
 		},
+		{
+			name: "--parallel 空格取值",
+			args: []string{"--parallel", "4", "--only=calc-single"},
+			want: evalOptions{mode: "single", only: "calc-single", parallelSet: true, parallelRaw: "4"},
+		},
+		{
+			name: "--parallel= 与 html 混用",
+			args: []string{"--parallel=8", "--html=out/r.html"},
+			want: evalOptions{mode: "single", htmlOut: true, htmlPath: "out/r.html", parallelSet: true, parallelRaw: "8"},
+		},
+		{
+			name: "--parallel 后跟 flag 时不吞掉 flag",
+			args: []string{"--parallel", "--json"},
+			want: evalOptions{mode: "single", jsonOut: true, parallelSet: true},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -82,5 +97,27 @@ func TestResolveHTMLPath(t *testing.T) {
 	}
 	if got := resolveHTMLPath(evalOptions{htmlOut: true, htmlPath: "out/x.html"}); got != "out/x.html" {
 		t.Errorf("显式路径应原样返回, 实际 %q", got)
+	}
+}
+
+func TestParseParallel(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{raw: "1", want: 1},
+		{raw: "4", want: 4},
+		{raw: " 8 ", want: 8},
+		{raw: "16", want: 16},
+	} {
+		got, err := parseParallel(tc.raw)
+		if err != nil || got != tc.want {
+			t.Errorf("parseParallel(%q) = (%d, %v), 期望 (%d, nil)", tc.raw, got, err, tc.want)
+		}
+	}
+	for _, raw := range []string{"", "0", "-1", "17", "abc", "1.5"} {
+		if got, err := parseParallel(raw); err == nil {
+			t.Errorf("parseParallel(%q) 应报错, 实际返回 %d", raw, got)
+		}
 	}
 }

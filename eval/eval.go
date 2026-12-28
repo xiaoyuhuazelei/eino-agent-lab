@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cloudwego/eino/adk"
@@ -62,7 +63,9 @@ type Report struct {
 	Total       int          `json:"total"`
 	Passed      int          `json:"passed"`
 	PassRate    float64      `json:"pass_rate"`
-	DurationMs  int64        `json:"duration_ms"`
+	DurationMs  int64        `json:"duration_ms"`        // 各用例耗时之和(串行时即墙钟耗时)
+	WallMs      int64        `json:"wall_ms,omitempty"`  // 整轮实际墙钟耗时, 并发时小于 DurationMs
+	Parallel    int          `json:"parallel,omitempty"` // 并发路数(1 为串行)
 	TotalTokens int          `json:"total_tokens"`
 	Results     []CaseResult `json:"results"`
 }
@@ -151,11 +154,15 @@ func hasTool(names []string, want string) bool {
 	return false
 }
 
-// RunOption 是 Run 的可选配置(如挂远端 trace 上报)。
+// MaxParallel 是并发评测的路数上限, 防止把模型端点打满触发 429 限流。
+const MaxParallel = 16
+
+// RunOption 是 Run 的可选配置(如挂远端 trace 上报、设置并发路数)。
 type RunOption func(*runOptions)
 
 type runOptions struct {
-	lf *obs.Langfuse
+	lf       *obs.Langfuse
+	parallel int
 }
 
 // WithLangfuse 让每条用例在本地 JSONL trace 之外, 再向 Langfuse 上报一条可视化 trace。
@@ -164,59 +171,79 @@ func WithLangfuse(lf *obs.Langfuse) RunOption {
 	return func(o *runOptions) { o.lf = lf }
 }
 
-// Run 用 Runner 逐条执行评测用例, 同时为每条用例落一份 trace。
+// WithParallel 设置同时执行的用例路数(默认 1 即串行)。
+// n < 1 按 1 处理, n > MaxParallel 截断到 MaxParallel;
+// 每条用例仍各占一份独立 trace 与 Langfuse trace, 报告里的结果顺序始终与用例定义一致。
+func WithParallel(n int) RunOption {
+	return func(o *runOptions) {
+		if n < 1 {
+			n = 1
+		}
+		if n > MaxParallel {
+			n = MaxParallel
+		}
+		o.parallel = n
+	}
+}
+
+// Run 用 Runner 逐条(或并发)执行评测用例, 同时为每条用例落一份 trace。
 func Run(ctx context.Context, runner *adk.Runner, cases []Case, traceDir string, opts ...RunOption) (*Report, error) {
-	var ro runOptions
+	ro := runOptions{parallel: 1}
 	for _, opt := range opts {
 		opt(&ro)
 	}
+	runStart := time.Now()
 	runID := time.Now().Format("20060102-150405")
-	report := &Report{RunID: runID, Total: len(cases)}
+	report := &Report{RunID: runID, Total: len(cases), Parallel: ro.parallel}
+	results := make([]CaseResult, len(cases))
 
-	for _, c := range cases {
-		rec, err := obs.NewRecorder(traceDir, runID+"-"+c.ID)
-		if err != nil {
-			return nil, err
+	if ro.parallel <= 1 {
+		for i, c := range cases {
+			res, err := runCase(ctx, runner, c, traceDir, runID, ro.lf)
+			if err != nil {
+				return nil, err
+			}
+			results[i] = res
 		}
-		caseCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-		traceCtx := ro.lf.StartTrace(caseCtx, "eval."+c.ID, runID+"-"+c.ID, "eval", "case:"+c.ID)
-		caseStart := time.Now()
-		handlers := []callbacks.Handler{rec.Handler()}
-		if h := ro.lf.Handler(); h != nil {
-			handlers = append(handlers, h)
+	} else {
+		// 有界 worker 池: semaphore 控并发, 每个 goroutine 只写自己下标的结果槽,
+		// 所以无需锁就能保持报告顺序与用例定义一致。
+		sem := make(chan struct{}, ro.parallel)
+		var wg sync.WaitGroup
+		var errOnce sync.Once
+		var firstErr error
+		for i, c := range cases {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(i int, c Case) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				res, err := runCase(ctx, runner, c, traceDir, runID, ro.lf)
+				if err != nil {
+					errOnce.Do(func() { firstErr = err })
+					return
+				}
+				results[i] = res
+			}(i, c)
 		}
-		answer, runErr := collect(traceCtx, runner, c.Question, handlers...)
-		ro.lf.EndTrace(traceCtx, answer)
-		cancel()
-		summary := rec.Summary()
-		_ = rec.Close()
+		wg.Wait()
+		if firstErr != nil {
+			return nil, firstErr
+		}
+	}
 
-		res := CaseResult{
-			ID:          c.ID,
-			Name:        c.Name,
-			Question:    c.Question,
-			Answer:      answer,
-			DurationMs:  time.Since(caseStart).Milliseconds(),
-			TotalTokens: summary.TotalTokens,
-			ToolNames:   summary.ToolNames,
-			TraceFile:   traceFile(traceDir, runID+"-"+c.ID),
-		}
-		if runErr != nil {
-			res.Failures = append(res.Failures, "运行错误: "+runErr.Error())
-		} else {
-			res.Failures = append(res.Failures, Check(c, answer, summary)...)
-		}
-		res.Pass = len(res.Failures) == 0
+	for _, res := range results {
 		if res.Pass {
 			report.Passed++
 		}
 		report.DurationMs += res.DurationMs
 		report.TotalTokens += res.TotalTokens
-		report.Results = append(report.Results, res)
 	}
+	report.Results = results
 	if report.Total > 0 {
 		report.PassRate = float64(report.Passed) / float64(report.Total)
 	}
+	report.WallMs = time.Since(runStart).Milliseconds()
 	// 评测是短命进程: 结束前把 Langfuse 缓冲刷出去, 避免丢 trace
 	if ro.lf.Enabled() {
 		fctx, fcancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -224,6 +251,45 @@ func Run(ctx context.Context, runner *adk.Runner, cases []Case, traceDir string,
 		fcancel()
 	}
 	return report, nil
+}
+
+// runCase 执行单条用例并汇总断言与 trace 指标; 每条用例的 Recorder / trace 上下文完全独立,
+// 因此可以并发调用。
+func runCase(ctx context.Context, runner *adk.Runner, c Case, traceDir, runID string, lf *obs.Langfuse) (CaseResult, error) {
+	rec, err := obs.NewRecorder(traceDir, runID+"-"+c.ID)
+	if err != nil {
+		return CaseResult{}, err
+	}
+	caseCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	traceCtx := lf.StartTrace(caseCtx, "eval."+c.ID, runID+"-"+c.ID, "eval", "case:"+c.ID)
+	caseStart := time.Now()
+	handlers := []callbacks.Handler{rec.Handler()}
+	if h := lf.Handler(); h != nil {
+		handlers = append(handlers, h)
+	}
+	answer, runErr := collect(traceCtx, runner, c.Question, handlers...)
+	lf.EndTrace(traceCtx, answer)
+	cancel()
+	summary := rec.Summary()
+	_ = rec.Close()
+
+	res := CaseResult{
+		ID:          c.ID,
+		Name:        c.Name,
+		Question:    c.Question,
+		Answer:      answer,
+		DurationMs:  time.Since(caseStart).Milliseconds(),
+		TotalTokens: summary.TotalTokens,
+		ToolNames:   summary.ToolNames,
+		TraceFile:   traceFile(traceDir, runID+"-"+c.ID),
+	}
+	if runErr != nil {
+		res.Failures = append(res.Failures, "运行错误: "+runErr.Error())
+	} else {
+		res.Failures = append(res.Failures, Check(c, answer, summary)...)
+	}
+	res.Pass = len(res.Failures) == 0
+	return res, nil
 }
 
 func collect(ctx context.Context, runner *adk.Runner, question string, handlers ...callbacks.Handler) (string, error) {

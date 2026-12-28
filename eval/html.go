@@ -59,7 +59,9 @@ type htmlView struct {
 	PassRatePct    float64
 	DurationText   string
 	DurationRaw    string
+	DurationSub    string
 	TotalTokensTxt string
+	Parallel       int
 	Cases          []htmlCaseView
 }
 
@@ -94,6 +96,15 @@ func buildHTMLView(r *Report) htmlView {
 	failed := total - passed
 	allPass := total > 0 && failed == 0
 
+	elapsed := r.WallMs
+	if elapsed <= 0 {
+		elapsed = r.DurationMs
+	}
+	durationSub := formatInt(int(elapsed)) + " ms"
+	if r.Parallel > 1 {
+		durationSub = fmt.Sprintf("并发 %d 路 · 用例累计 %s (%s ms)",
+			r.Parallel, formatDuration(r.DurationMs), formatInt(int(r.DurationMs)))
+	}
 	v := htmlView{
 		RunID:          r.RunID,
 		Mode:           r.Mode,
@@ -101,9 +112,11 @@ func buildHTMLView(r *Report) htmlView {
 		Passed:         passed,
 		Failed:         failed,
 		AllPass:        allPass,
-		DurationText:   formatDuration(r.DurationMs),
-		DurationRaw:    formatInt(int(r.DurationMs)) + " ms",
+		DurationText:   formatDuration(elapsed),
+		DurationRaw:    formatInt(int(elapsed)) + " ms",
+		DurationSub:    durationSub,
 		TotalTokensTxt: formatInt(r.TotalTokens),
+		Parallel:       r.Parallel,
 	}
 	switch {
 	case total == 0:
@@ -326,7 +339,7 @@ footer.page{margin-top:26px; color:var(--muted); font-size:12px; text-align:cent
   <header class="top">
     <div>
       <div class="eyebrow">eino-agent-lab · Eval Report</div>
-      <h1>评测报告 <span class="runid">{{.RunID}}</span>{{if .Mode}}<span class="mode">{{.Mode}}</span>{{end}}</h1>
+      <h1>评测报告 <span class="runid">{{.RunID}}</span>{{if .Mode}}<span class="mode">{{.Mode}}</span>{{end}}{{if gt .Parallel 1}}<span class="mode">{{.Parallel}} 路并发</span>{{end}}</h1>
     </div>
     <span class="pill {{if .AllPass}}ok{{else if eq .Total 0}}muted{{else}}bad{{end}}">{{.StatusText}}</span>
   </header>
@@ -346,7 +359,7 @@ footer.page{margin-top:26px; color:var(--muted); font-size:12px; text-align:cent
     <div class="card">
       <div class="label">总耗时</div>
       <div class="big">{{.DurationText}}</div>
-      <div class="sub">{{.DurationRaw}}</div>
+      <div class="sub">{{.DurationSub}}</div>
     </div>
     <div class="card">
       <div class="label">失败用例</div>

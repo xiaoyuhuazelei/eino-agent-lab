@@ -182,6 +182,34 @@ func TestRenderHTMLEmptyReport(t *testing.T) {
 	}
 }
 
+// TestRenderHTMLParallel 并发评测时总耗时展示墙钟时间, 并在副标题解释与累计耗时的区别。
+func TestRenderHTMLParallel(t *testing.T) {
+	r := &eval.Report{
+		RunID: "20261226-163000", Mode: "single", Parallel: 4,
+		Total: 2, Passed: 2, PassRate: 1,
+		DurationMs: 10_000, WallMs: 4_000, TotalTokens: 3_446,
+		Results: []eval.CaseResult{
+			{ID: "c1", Name: "用例一", Pass: true, Answer: "ok", DurationMs: 3500, TotalTokens: 1700},
+			{ID: "c2", Name: "用例二", Pass: true, Answer: "ok", DurationMs: 6500, TotalTokens: 1746},
+		},
+	}
+	out, err := eval.RenderHTML(r)
+	if err != nil {
+		t.Fatalf("渲染 HTML 失败: %v", err)
+	}
+	s := string(out)
+	for _, want := range []string{
+		"4 路并发",
+		"4.0s",
+		"并发 4 路 · 用例累计 10.0s (10,000 ms)",
+		"3,446",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("并发看板缺少 %q", want)
+		}
+	}
+}
+
 // TestWriteHTML 写入时自动创建父目录, 文件内容与 RenderHTML 一致; 空路径拒绝。
 func TestWriteHTML(t *testing.T) {
 	r := &eval.Report{
