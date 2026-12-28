@@ -171,6 +171,8 @@ go test ./...                                           # 离线单测(假模型
 
 ### 并发执行（`--parallel`）
 
+> 完整参数说明、输出口径、实现机制、实测数据与排错见 [PARALLEL.md](PARALLEL.md)。
+
 `eval.WithParallel(n)` 在 `eval.Run` 里用有界 worker 池（channel 信号量）并发执行用例：每条用例各开一个 `obs.Recorder`、90s 超时 ctx 与 Langfuse trace，结果写回 `results[i]` 保证**报告顺序与用例定义一致**；`Report.WallMs` 记录整轮墙钟耗时，`Report.DurationMs` 保留各用例耗时之和，终端与 HTML 看板在并发时同时展示两者。
 
 | 用法 | 行为 |
@@ -470,6 +472,7 @@ CLI 打印工具/参数/原因, 读一行 y/N -> agent.Approver 返回 true/fals
 
 ```text
 AgentEino/
+├── PARALLEL.md   # --parallel 并发评测参数、输出口径、实现机制、实测数据与排错
 ├── config/       # 配置加载(.env)、BaseURL 归一化、端点识别、TOKEN_BUDGET 预算默认值
 ├── agent/        # Eino ChatModelAgent + 工具 + 工具错误恢复 + HITL 审批 + 流式多轮 + 取消续跑
 │   ├── agent.go        # 单 Agent runner (计算/时间/读文件 + 写/发布; NewRunner / NewStreamingRunner)
