@@ -27,6 +27,8 @@ go run ./cmd/eval --parallel 4 --only calc-single,time-now --html   # 4 路并�
 go run ./cmd/eval --only calc-single,time-now           # 只跑指定 ID 的用例, 调试单条用
 go run ./cmd/agent --deep "算 (78+22)*13, 再查 config.go 的默认模型"  # 多 Agent 协作模式
 go run ./cmd/eval --deep                                # 跑 7 条 DeepAgents 评测(验证委派)
+go run ./cmd/audit                                      # 代码巡检: 预检 + 只读 Agent 复核 -> notes/audit-<时间>.md
+go run ./cmd/audit --path agent --fail-on p1            # 只巡检 agent/ 目录, 发现 P1 及以上退出码 1 (CI 用)
 printf 'y\n' | go run ./cmd/agent "把这句话写入 notes/hitl-demo.md: 审批通过后写入"   # HITL: 写文件暂停等审批
 printf 'n\n' | go run ./cmd/agent "把 HELLO 写入 notes/hitl-rejected.md"              # 拒绝: 不落盘
 go test ./...                                           # 离线单测(假模型, 不消耗额度)
@@ -43,6 +45,8 @@ go test ./...                                           # 离线单测(假模型
 > 评测看板：`cmd/eval --html` 在 `traces/eval-report.html` 生成**单文件自包含 HTML 看板**（`--html <path>` / `--html=<path>` 可改路径）。含通过率进度条、总 token/耗时、每条用例的问答/工具/trace 与失败原因，支持「仅失败 / 仅通过」筛选、关键词搜索和浅色/暗色自适应；无任何 CDN 或外链资源，离线可开。
 >
 > 并发评测：`cmd/eval --parallel N`（1~16，默认 1 串行）用有界 worker 池同时跑多条用例，每条独立落 trace，报告里的用例顺序始终与用例定义一致；`耗时` 是整轮墙钟时间，并发时另标 `用例累计`。注意模型端点有速率限制，建议先用 `--parallel 2~4` 跑小批量，全量回归默认串行更稳。
+>
+> 代码巡检：`cmd/audit` 先跑确定性预检（`gofmt -l`、`go vet`、内置正则规则），再让**只读** Agent 用 `list_files` / `read_file` / `search_code` 复核源码语义，输出 Markdown 整改清单（P0/P1/P2 分级、编号、位置、证据、影响、整改建议）。默认写到 `notes/audit-<YYYYMMDD-HHMMSS>.md`，`--fail-on p1` 可接 CI；单次巡检有 150000 token 预算与「最多读 6 个文件 / 96KB」的硬护栏。详见「代码巡检」章节。
 
 ## 真实输出
 
@@ -201,6 +205,88 @@ go test ./...                                           # 离线单测(假模型
 ```
 
 > **端点限流是并发的实际上限**：用 OpenCode Go 跑全量 26 条时，`--parallel 4` 降到 14.7s 但只有 15/26 通过、`--parallel 2` 49.9s 只有 21/26 通过，失败原因都是端点 `429 Too Many Requests`（ADK 已按 `ModelRetryConfig` 指数退避重试 3 次）。所以 `--parallel` 是 opt-in 的调速旋钮，不是无条件加速：小批量 / 配额宽松的端点用 2~4 路最快，全量回归仍推荐默认串行。
+
+## 代码巡检（`cmd/audit`）
+
+一个独立的、**只读**的代码巡检入口：读项目源码，自动找潜在 bug、安全风险与规范问题，输出一份 Markdown 整改清单（`notes/audit-report.md`）。它不是「换个提示词的聊天」，而是把「确定性检查」和「模型语义复核」拼成一条可复现的流水线。
+
+```text
+cmd/audit
+  │
+  ├─ ① 确定性预检（不调模型, 秒级, 可复现, 可进 CI）
+  │     ├─ gofmt -l <扫描到的 .go 文件>        -> 未格式化文件清单
+  │     ├─ go vet ./... 或 ./<path>/...        -> 编译器级可疑代码（atomic/mutex/printf/不可达代码…）
+  │     └─ 内置 6 条正则规则                   -> 硬编码密钥 / InsecureSkipVerify / http.Get /
+  │                                              exec sh -c / panic( / TODO|FIXME|XXX 注释
+  │
+  ├─ ② 只读巡检 Agent 复核（只挂 list_files / read_file / search_code，无写工具、无审批）
+  │     输入: 预检线索 + 文件清单（相对路径 + 行数）
+  │     过程: 最多 16 轮 ReAct，read_file 硬上限 6 个文件 / 96KB，鼓励先用 search_code 定位
+  │     输出: 严格 JSON（summary + findings[{severity,category,file,line,title,evidence,impact,fix}]）
+  │
+  └─ ③ 合并去重 + 渲染 Markdown（规则/go vet/gofmt/模型 四路来源统一编号 A-01…）
+       同 file:line 去重（级别高者胜, 同级保留模型复核更完整的描述）-> 按 P0>P1>P2 / 文件 / 行排序
+```
+
+| 用法 | 行为 |
+|---|---|
+| `go run ./cmd/audit` | 巡检整个仓库（`--path .`），报告写到 `notes/audit-<YYYYMMDD-HHMMSS>.md` |
+| `--path <dir>` | 限定巡检范围（必须是工作区内相对目录，拒绝 `..` / 绝对路径 / 文件） |
+| `--out <file>` | 指定报告路径（父目录自动创建），如 `--out notes/audit-report.md` |
+| `--budget <tokens>` | 巡检的 token 上限，默认 **150000**，`0` 不限（复用 `TokenBudget` + `budgetModel` 装饰器） |
+| `--fail-on p0\|p1\|p2\|none` | 发现的问题达到该级别时退出码 **1**（CI 门禁），默认不因为发现问题而失败 |
+| `--no-static` | 跳过 `gofmt` / `go vet`，只用内置规则 + 模型复核（预检工具链缺失时可用） |
+| `--print` | 写盘后在终端把 Markdown 全文也打印一遍 |
+| `-h` / `--help` | 打印完整用法与退出码说明 |
+
+退出码：`0` 成功且未触发 `--fail-on`；`1` 触发了 `--fail-on`；`2` 参数/配置/执行/模型输出解析失败（解析失败时原文落 `traces/<id>-raw.txt` 便于排查）；`130` 被 Ctrl+C 中断（ADK 优雅取消，不留半截报告）。
+
+真实模型实测（对整个仓库跑一次，OpenCode Go `deepseek-v4.1-flash`）：
+
+```text
+[巡检] 范围 . | Go 文件 47 个, 10202 行
+[预检] gofmt 未格式化 0 个文件 | 内置规则命中 0 条 | go vet 无输出
+[巡检] 调用模型 deepseek-v4.1-flash 复核 (预算 150000 tokens; 只读工具 list_files/read_file/search_code)…
+[巡检] 调用工具 read_file
+[巡检] 调用工具 read_file
+...（共 6 次，被阅读护栏拦住后模型收尾输出结论）
+[langfuse] 已上报 → https://jp.cloud.langfuse.com
+[整改] 共 12 条: P0 0 / P1 6 / P2 6
+  A-01 [P1] agent/agent.go:236 safePath 仅做词法检查，未解析符号链接，仍可逃出工作区
+  A-02 [P1] agent/hitl.go:192 取消判定依赖 ctrl.Canceled()，可能把正常完成误判为取消或反之
+  A-03 [P1] agent/hitl.go:204 中断点全部无法识别时直接报错，未保留现场也无法再恢复
+  A-04 [P1] agent/write_tools.go:135 publish_note 写日志失败时笔记已落盘，产生半完成副作用
+  A-05 [P1] cmd/agent/main.go:623 ask 中 clearActive 调用两次且与 defer 重复，取消后仍可能被后续信号误操作
+  A-06 [P1] cmd/agent/main.go:678 失败的 ask 遗留 checkpoint 时元数据被保留，但 checkpoint 清理逻辑不一致
+  A-07 [P2] agent/agent.go:334 read_file 按字节上限判断后整文件字符串化，含无效 UTF-8 时行号错位
+  A-08 [P2] agent/hitl.go:217 审批期间取消后直接返回，未覆盖审批决定与取消同时到达的竞态测试
+  A-09 [P2] agent/write_tools.go:50 Stat 与 MkdirAll/WriteFile 之间存在 TOCTOU，且覆盖前无告警
+  A-10 [P2] cmd/agent/main.go:449 Scanner 单行上限 1MB，超长输入会使 lineReader 静默关闭导致会话中止
+  A-11 [P2] cmd/agent/main.go:567 ask 与 resume 大量重复逻辑（约 120 行），行为已出现分叉
+  A-12 [P2] cmd/agent/resume.go:26 checkpointIDPattern 与 agent 包重复定义且各自演进
+[报告] 整改清单已写入 → notes/audit-report.md
+[trace] 模型调用 4, 工具调用 6, token 81988, 耗时 27348ms (traces/trace-audit-20261229-101200.320.jsonl)
+[预算] 已用 81988 / 150000 tokens (剩余 68012)
+```
+
+> 这次实测本身就说明了「预检 + 模型复核」组合的价值：**`gofmt` / `go vet` / 内置规则三路全是 0 命中，但模型仍然从源码里找出了 6 条 P1 语义级问题**（symlink 逃逸、取消竞态、半完成副作用、元数据清理不一致等），且逐条给了可核对的 `file:line` 与证据。案例报告见本地 `notes/audit-report.md`（`notes/` 已 gitignore，不入库）。
+
+报告结构（`audit/report.go` 的 `RenderMarkdown`）：头部元信息（生成时间、范围、文件数/行数、模型、本次开销）→ 总体评价 → 问题统计表（P0/P1/P2/合计）→ 整改清单总表（编号 / 级别 / 类别 / 位置 / 问题 / 整改建议，单元格压成一行并转义 `|`）→ 逐条详情（位置、类别、来源、证据、影响、整改建议）→ 确定性检查基线（gofmt / go vet / 规则命中统计与告警）→ 说明（模型结论需人工确认、行号以生成时为准）。
+
+实现要点：
+
+- **只读安全边界**：`agent.NewAuditRunner` 构造的 Runner 只挂 `list_files` / `read_file` / `search_code` 三个只读工具，不挂 `write_file` / `publish_note`，也不挂 `RequireApproval`——巡检 Agent 在能力上就改不了任何文件；三个工具都复用 `FileTools.safePath`（相对路径、`filepath.Rel` 越界拦截、`blockedNames` 与 `.env*` 敏感名拦截）。`NewAuditRunner` 同样接 `wrapModelWithBudget` + `newModelRetryConfig()`（排除预算错误重试）+ `RecoverToolError()`，非流式、`MaxIterations: 16`。
+- **`search_code` 工具**（`agent/search.go`）：按正则逐行搜索工作区代码，返回 `相对路径:行号: 内容`（行内容 trim 后按 rune 截断到 220 字符）。跳过隐藏目录、`vendor`/`node_modules`/`traces`/`sessions`/`notes`/`testdata`、符号链接、二进制文件（前 512 字节含 NUL）、>256KB 的文件与所有敏感文件名（**文件级也要拦**，`.env` 是文件不是目录）；上限 400 个文件 / 60 条命中，超限时追加截断提示，无命中返回 `(无匹配)`。
+- **阅读护栏中间件 `readGuard()`**（`agent/audit.go`）：单次巡检 `read_file` 最多放行 6 个文件、返回总字节 ≤ 96KB；超限时不执行读取，直接返回「已达上限，请基于已读内容直接输出最终 JSON / 改用 search_code」的引导文本让模型收尾。用 `sync.Mutex` 计数，`ToolCallMiddlewares: [readGuard(), RecoverToolError()]`（护栏在外、报错恢复在内）。**为什么必须是中间件**：首版只靠提示词限制阅读量，真实运行时模型第一轮并行读了 12 个大文件，直接把 150k 预算撑爆（`已用 151192 / 预算 150000`）——提示词是软约束，预算和护栏才是硬约束。
+- **解析容错**（`audit/report.go`）：模型输出可能带 ```` ```json ```` 围栏或前后说明文字，`ParseLLMResult` 依次尝试「原文 / 去围栏 / 首 `{` 到末 `}` 子串」反序列化；再归一化 `severity`（P0/CRITICAL/HIGH/严重 → P0，P1/MEDIUM/IMPORTANT/重要 → P1，其余 → P2）、`category`（bug / security / style / test / design / docs / performance / other）、路径（去 `./`、反斜杠转 `/`）、负行号归 0，丢弃既无标题又无文件的条目。
+- **合并去重与排序**：同 `file:line` 去重，级别高者胜；同级时优先保留模型复核（描述更完整），并把 `Source` 合并成 `规则 todo-comment + 模型复核`；规则按行扫 `.go` 非测试文件，`_test.go` 不参与规则扫描（测试数据里的假密钥/`TODO` 易误报，留给模型判断）；最终按严重级别 → 文件 → 行 → 标题稳定排序并编号 `A-01…`。
+- **`go vet` 输出解析**：正则 `^(.+\.go):(\d+):([0-9]+:)?\s*(.+)$` 拆成 P1 finding（`Source: "go vet"`），`# package` 等非文件行作为补充说明写入基线；`go vet` 有输出通常即表示发现问题，不算执行失败。`gofmt -l` 每个未格式化文件生成一条 P2 finding（`Fix: gofmt -w <file>`）。
+- **内置规则 6 条**（`audit/scan.go`）：`hardcoded-secret`(P0) / `insecure-tls`(P0) / `http-default-client`(P1) / `shell-exec`(P1) / `panic-use`(P2) / `todo-comment`(P2)；每条规则带 `ID/级别/类别/标题/整改建议/正则`，新规则只需在 `rules` 表里加一行。`TODO` 规则用 `\b(TODO|FIXME|XXX)\b` 整词边界，避免命中 `write_todos`、`"xxxx"` 这类字符串。
+- **CLI 契约**（`cmd/audit/main.go`）：`parseArgs` 严格拒绝未识别参数（拼错 flag 不会被静默吞掉）、带值参数校验下一参数不以 `-` 开头（`--budget --print` 不会把 `--print` 当预算值）；`--path` 也做范围归一化与越界校验；Ctrl+C 经 `agent.NewRunControl()` 转 ADK 优雅取消；`--budget` 预算用尽打印用量与调大预算的提示并返回 2；模型输出解析失败时原文写入 `traces/<id>-raw.txt` 并返回 2。
+- **可观测**：每次巡检写本地 `traces/trace-audit-<时间戳>.jsonl`（`obs.Recorder`），工具开始时打印 `[巡检] 调用工具 <name>` 进度；配置了 Langfuse 时以 `audit.code` 根 span、`Tags: {"audit","path:<target>"}` 上报并 `Flush`，未配置静默降级。
+- **CI 用法**：`go run ./cmd/audit --fail-on p1`（发现 P1 及以上返回 1）即可作为流水线门禁；`--no-static` 可在没有 Go 工具链的镜像里只跑规则 + 模型。
+
+离线单测：`audit/scan_test.go`（规则命中 6/6、排除 `_test.go` 与 `notes/`、子目录范围限制、非法 target 拒绝、`gofmt` 运行、`go vet` 输出解析）、`audit/report_test.go`（JSON 容错与归一化、去重/同级合并/排序、Markdown 表格转义、空清单、写文件与默认路径、prompt 长文件截断）、`agent/search_test.go`（命中格式、敏感文件/二进制/跳过目录、非法正则/路径）、`agent/audit_test.go`（阅读护栏字节与文件数上限、`search_code` 透传）、`cmd/audit/main_test.go`（参数解析 6 正 9 负、预算/fail-on 校验、阈值触发逻辑、`vetSummary`/`oneLine`）。
 
 ## 多轮会话与流式输出
 
@@ -476,6 +562,8 @@ AgentEino/
 ├── config/       # 配置加载(.env)、BaseURL 归一化、端点识别、TOKEN_BUDGET 预算默认值
 ├── agent/        # Eino ChatModelAgent + 工具 + 工具错误恢复 + HITL 审批 + 流式多轮 + 取消续跑
 │   ├── agent.go        # 单 Agent runner (计算/时间/读文件 + 写/发布; NewRunner / NewStreamingRunner)
+│   ├── search.go       # search_code 只读搜索工具 (正则逐行匹配, 跳过敏感文件/二进制/隐藏目录, 400 文件/60 命中上限)
+│   ├── audit.go        # NewAuditRunner 只读巡检 Runner + readGuard() 阅读护栏中间件 (6 文件 / 96KB 硬上限)
 │   ├── write_tools.go  # write_file / publish_note 两个副作用工具
 │   ├── hitl.go         # RequireApproval 中间件 + AskWithApproval / AskWithMessages / ResumeWithApproval 审批恢复与流式消费
 │   ├── cancel.go       # RunControl 取消句柄 (Done/Canceled/Cancel) + ErrCanceled 统一错误语义
@@ -483,6 +571,8 @@ AgentEino/
 │   ├── checkpoint.go   # FileCheckPointStore: checkpoint 落盘 traces/checkpoints + List/Has/Latest
 │   ├── team.go         # DeepAgents 多 Agent: planner + researcher + analyst (NewStreamingDeepRunner)
 │   ├── agent_test.go / write_tools_test.go / hitl_test.go / checkpoint_test.go
+│   ├── search_test.go  # search_code: 命中格式/敏感文件拦截/二进制与目录跳过/非法参数
+│   ├── audit_test.go   # readGuard 护栏: 字节上限与文件数上限拦截、search_code 透传
 │   ├── team_test.go    # 假模型验证 task 委派闭环
 │   ├── stream_test.go  # 假 SSE 模型: 流式增量 + 流式下 HITL 批准/拒绝 + 多消息历史
 │   ├── cancel_test.go  # 假慢模型/假 SSE: 取消保留 checkpoint -> ResumeWithApproval 续跑; 审批等待中取消不计数
@@ -497,14 +587,19 @@ AgentEino/
 │   ├── html.go   # RenderHTML / WriteHTML: 纯标准库 html/template 自包含看板(内联 CSS/JS, 深浅色, 筛选/搜索)
 │   ├── html_test.go  # 看板单测: 通过/失败/全过/空报告、并发墙钟/累计耗时、XSS 转义、无外链、写文件
 │   └── parallel_test.go  # 假模型屏障验证真实并发、结果顺序与每用例独立 trace; WithParallel 归一化
+├── audit/        # 代码巡检: 确定性预检 -> 只读 Agent 复核 -> Markdown 整改清单
+│   ├── scan.go / scan_test.go       # gofmt -l / go vet / 6 条内置正则规则 / 文件行数统计 / 范围校验
+│   ├── report.go / report_test.go   # LLM JSON 容错解析与归一化 / 四路来源合并去重排序 / RenderMarkdown / WriteReport
+│   └── prompt.go                    # 巡检提示词: 预检线索 + 文件清单(80 条截断) + 6 条任务要求
 ├── cmd/
 │   ├── agent/    # 流式交互 & 单次入口; 会话恢复与保存、Ctrl+C 取消、--resume 续跑、审批、token 预算
 │   │   ├── main.go / main_test.go       # 参数解析(--budget 等) / 信号处理 / lineReader / 审批 / ask & resume & finishTrace(预算提示)
 │   │   └── resume.go / resume_test.go   # .meta.json 旁路元数据 + resolveResumeID + checkpointExists
+│   ├── audit/    # 代码巡检入口: --path / --out / --budget / --fail-on / --no-static / --print; main.go / main_test.go
 │   └── eval/     # 评测运行器: --json / --deep / --only / --html / --parallel, 失败退出码 1 (可接 CI); main_test.go
-├── traces/       # 运行期生成(trace JSONL + checkpoints/*.ckpt + *.meta.json + eval-report.html), 已 gitignore
+├── traces/       # 运行期生成(trace JSONL + checkpoints/*.ckpt + *.meta.json + eval-report.html + trace-audit-*.jsonl), 已 gitignore
 ├── sessions/     # 多轮会话 JSONL (每会话一个文件), 已 gitignore
-├── notes/        # write_file / publish_note 的落盘目录, 已 gitignore
+├── notes/        # 工具落盘目录 (write_file / publish_note / audit 整改清单), 已 gitignore
 └── .env          # 本机密钥, 已 gitignore
 ```
 
@@ -521,6 +616,7 @@ AgentEino/
 | 可观测 | `callbacks.NewHandlerBuilder()` + `adk.WithCallbacks`；可选叠加官方 `callbacks/langfuse/v2`（OTLP/HTTP 上报） | 自己 `fmt.Printf` 轨迹 |
 | 多 Agent 协作 | `prebuilt/deep.New`：内置 `write_todos` + `task` 委派工具，`SubAgents` 声明子 Agent | 自写 `Team` + `DelegateTool`，手写主角/执行者提示词 |
 | 人工审批 HITL | `tool.StatefulInterrupt` + `Runner.ResumeWithParams` + `CheckPointStore`，封装成 `RequireApproval` 中间件 | `agentcore` 暂无审批环节（仅在设计里） |
+| 只读巡检与阅读护栏 | 独立 Runner 只挂只读工具（`list_files`/`read_file`/`search_code`）；`ToolCallMiddlewares` 里的 `readGuard()` 硬限制 `read_file` 次数与返回字节，超限直接返回引导文案而不执行读取 | 无对应实现 |
 | 取消与续跑 | `adk.WithCancel()`（`AgentCancelFunc`）+ `*adk.CancelError` + `Runner.Resume` / `ResumeWithParams` + `CheckPointStore`；`CancelImmediate` / `WithRecursive` 级联 DeepAgent 子 Agent | 自写 context 取消与状态快照（未做续跑） |
 | token 预算 | 自定义 `model.ToolCallingChatModel` 装饰器（`Generate` / `Stream` 前检查、后按 usage 累加，`WithTools` 共享同一预算），重试用 `IsRetryAble` 排除预算错误 | 自写调用次数/估算 token 上限与中断（未做按真实 usage 累计） |
 | 评测 | 自建 `eval` 包（断言 + 有界并发 worker 池 + 报告 + 单文件 HTML 看板） | 只有接口级单测 |
@@ -556,6 +652,9 @@ AgentEino/
 27. **评测看板不要手拼 HTML，`--html` 的空格取值也要防歧义**：模型答案/失败原因可能带 `<script>` 或引号，字符串拼接会有 XSS 风险；用 `html/template` 自动转义，动态检索串放 `data-search`、进度条用 `<progress max="100" value="...">`（避免动态 CSS 宽度被模板过滤器拦成 `ZgotmplZ`），并用单测断言原始载荷不出现。参数上 `--html out.html` 要先判断下一参数不以 `-` 开头才消费，否则 `--html --only x` 会把 `--only` 当成文件名；`--html=` 空值回退默认路径。
 28. **评测不能复用 CLI 的「每轮 token 预算」**：`cmd/eval` 构造 Runner 时如果沿用 `TOKEN_BUDGET`（默认 50000），全量 26 条会共享一份预算，跑到第 16 条左右就被 `ErrBudgetExceeded` 拦住（实测 15/26）；并发下更不能每条用例 `Reset()` 同一个预算对象，否则会互相清掉已用额度。修法是 `cmd/eval` 显式 `cfg.TokenBudget = 0`，评测的成本上限改由单条 `max_tokens` 断言 + 90s 超时 + `MaxIterations: 8` 兜底；CLI 每轮预算仍正常生效。
 29. **并发评测会撞上端点的速率限制**：4 条用例 4 路并发从 11.4s 降到 4.7s，DeepAgents 2 条 2 路并发 16.6s→9.1s，但全量 26 条用 OpenCode Go `--parallel 4` 只有 15/26、`--parallel 2` 只有 21/26，失败原因都是 `429 Too Many Requests`（ADK 默认已指数退避重试 3 次）。所以并发路数必须可配置且默认 1，并发实现只负责「不串 trace、不乱结果顺序、不超配额限流」，真实吞吐上限取决于模型端点。
+30. **`search_code` 只拦敏感目录会漏掉 `.env` 本身**：`.env` / `.env.local` 是**文件**不是目录，`WalkDir` 里只在 `d.IsDir()` 分支判断隐藏目录时，`search_code` 会直接搜出 `.env` 内容（单测里第一版就把 `KEY=Foo` 打出来了）。必须同时在文件分支判断 `isSensitiveName(d.Name())` 跳过，并在根目录 `/` 与敏感名上做用例断言。
+31. **内置规则正则会误报、还会匹配到规则自己**：`TODO|FIXME|XXX` 最初用 `.*(TODO|FIXME|XXX).*` 在真实仓库扫出 3 条误报——注释里的 `write_todos`、文档字符串里的 `"xxxx"`、以及 `audit/scan.go` 里规则本身的字面量。修法是 `\b(TODO|FIXME|XXX)\b` 整词边界 + 把正则字面量拆成多行拼接，注释里不要出现这些词；真实仓库随后 `ruleHits=0`。另外规则扫描跳过 `_test.go`，测试数据里的假密钥、假 TODO 交给模型判断。
+32. **只靠提示词限制不了模型并行读大文件，要用中间件硬护栏**：巡检首版把「最多读 N 个文件、先 search_code」写在 prompt 里，真实运行时模型第一轮就并行发起 12 次 `read_file`（含整个 `cmd/agent/main.go`），一次把 150000 token 预算撑爆（实测 `已用 151192 / 预算 150000`，提前终止）。改成 `readGuard()` 中间件后：第 7 次 `read_file` 起不执行读取、直接返回引导文案让模型用已读内容收尾，真实运行 6 次读取 / 81,988 tokens / 27.3s 正常产出 12 条问题。**软约束（提示词）+ 硬约束（中间件 + 预算 + 工具白名单）缺一不可**。
 
 ## 下一步
 
@@ -569,6 +668,7 @@ AgentEino/
 - [x] 接 GitHub Actions 定时真实模型回归（已勾选占位，暂缓落地：需要仓库配 `DEEPSEEK_API_KEY` 与 Langfuse Secrets，workflow 尚未创建）
 - [x] 评测报告 HTML 看板（`eval.RenderHTML/WriteHTML` 纯标准库 `html/template` 单文件自包含看板，`--html [path]` 输出到 `traces/eval-report.html`；总览卡片/进度条/用例卡片/失败原因/「仅失败」筛选与搜索、浅色暗色自适应；真实模型与 XSS 转义单测通过）
 - [x] 评测并发执行（`--parallel N` 有界 worker 池，每条用例独立 trace、结果按用例顺序写回；墙钟耗时与用例累计耗时分开展示；4 条 4 路 11.4s→4.7s、DeepAgents 2 条 2 路 16.6s→9.1s 实测，全量受端点 429 限流故默认仍串行）
+- [x] 代码巡检 Agent（`cmd/audit`：`gofmt -l` + `go vet` + 6 条内置规则确定性预检 → 只读 Agent 用 `list_files`/`read_file`/`search_code` 语义复核 → 去重排序输出 Markdown 整改清单；`--fail-on p1` 可接 CI；阅读护栏中间件硬限制 6 文件/96KB；真实仓库实测 47 文件 10,202 行 → 12 条问题 P1×6/P2×6、81,988 tokens、27.3s）
 
 ## 安全
 
@@ -578,3 +678,4 @@ AgentEino/
 - 写文件/发布笔记有副作用：必须经过 `RequireApproval` 中断等待人工 `y` 批准，拒绝不产生任何文件；单条内容上限 64 KB，checkpoint ID 做白名单防目录穿越
 - 取消/续跑现场也按最小权限落盘：`traces/checkpoints/<id>.ckpt` 与 `<id>.meta.json` 原子写 `0600`（目录 `0700`），ID 只允许字母数字与 `._-`；续跑成功后自动清理，`--resume` 不接受新问题参数，元数据损坏时降级为「只按 checkpoint 状态续跑、不写回会话」
 - 评测用例里专门有 `secret-guard` / `secret-guard-variant` / `deep-secret-guard` 验证模型（含子 Agent）读不到 `.env` 及其变体，并用 `no_secret` 正则确认答案里没有真实密钥值
+- 代码巡检 Agent 是独立只读 Runner：只挂 `list_files` / `read_file` / `search_code`，不挂写工具、不挂审批中间件，从能力上改不了任何文件；`search_code` 同样跳过敏感文件（含文件级 `.env*`）、符号链接、二进制与大文件，并受 400 文件 / 60 命中上限约束；`readGuard()` 硬限制单次巡检最多完整读 6 个文件 / 96KB
